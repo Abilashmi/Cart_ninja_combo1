@@ -36,70 +36,107 @@ const replied = (conversationId, { body, name = 'Asha', from = 'team' }) => even
 });
 const statusChanged = (conversationId, from, to) => event('ticket.status_changed', { ticket: { conversation_id: conversationId }, from, to });
 
-test('hand-off by BRIX AI sends the transcript once; later merchant messages are forwarded', async () => {
-  const { sent, deps } = setup(async () => '[TEAM] The team will help with billing.');
-  const first = await chat.merchantSend(SHOP, { body: 'Why was I charged twice?', context: { name: 'Demo Store', owner: 'Priya', email: 'p@demo.test' } }, deps);
-  assert.equal(first.aiWillAnswer, true);
-  assert.equal(sent.length, 0, 'the AI has it: nothing goes to the dashboard yet');
+// Ticket sends run in the background (never hold the chat up): let them finish.
+const settle = () => new Promise((r) => setTimeout(r, 5));
 
-  await chat.aiAnswer(SHOP, deps); // [TEAM] = hand to the team
-  assert.equal(sent.length, 1);
-  assert.match(sent[0].message, /^Merchant: Why was I charged twice\?/);
-  assert.match(sent[0].message, /Note: /, 'the hand-over note is in the transcript');
-  assert.equal(sent[0].conv.shop, SHOP);
+test('chats BRIX AI answers go to the dashboard: store details + chat first, then each new message', async () => {
+  const { sent, deps } = setup();
+  const context = { name: 'Demo Store', owner: 'Priya', email: 'p@demo.test', domain: 'https://demo.test', shopifyPlan: 'Basic', plan: 'starter', embed: 'on', page: '/app/cartdrawer', features: { cart: true, cod: false } };
+  const first = await chat.merchantSend(SHOP, { body: 'How do I add a free gift?', context }, deps);
+  assert.equal(first.aiWillAnswer, true);
+  await settle();
+  assert.equal(sent.length, 1, 'sent while the AI has it');
+  assert.match(sent[0].message, /^Store details\nStore: Demo Store \(demo\.myshopify\.com\)\nOwner: Priya\nEmail: p@demo\.test\nWebsite: https:\/\/demo\.test\nShopify plan: Basic\nBRIX plan: starter\nApp embed: on\nPage open in BRIX: \/app\/cartdrawer\nFeatures on: cart\n\nMerchant: How do I add a free gift\?$/);
   assert.equal(sent[0].conv.context.owner, 'Priya', 'the ticket gets the store details');
 
-  const later = await chat.merchantSend(SHOP, { body: 'It was order #1042' }, deps);
-  assert.equal(later.aiWillAnswer, false);
-  assert.equal(sent.length, 2);
-  assert.equal(sent[1].message, 'It was order #1042', 'a single message, not the transcript again');
+  assert.equal((await chat.aiAnswer(SHOP, deps)).sender, 'ai');
+  await settle();
+  assert.equal(sent[1].message, 'BRIX AI: AI answer');
 
-  // "Talk to a person" on a chat the team already has sends nothing new.
-  await chat.merchantAskTeam(SHOP, deps);
-  assert.equal(sent.length, 2);
-});
-
-test('"Talk to a person" sends the transcript once, pressing it again does not', async () => {
-  const { sent, deps } = setup();
-  await chat.merchantSend(SHOP, { body: 'Hello' }, deps);
+  await chat.merchantSend(SHOP, { body: 'And change its colour?' }, deps);
+  await settle();
+  assert.equal(sent[2].message, 'And change its colour?', 'a lone merchant message goes as it is');
   await chat.aiAnswer(SHOP, deps);
-  await chat.merchantAskTeam(SHOP, deps);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0].message, /^Merchant: Hello\n\nBRIX AI: AI answer\n\nNote: /);
-  await chat.merchantAskTeam(SHOP, deps);
-  assert.equal(sent.length, 1);
+  await settle();
+  assert.deepEqual(sent.map((x) => x.message).slice(1), ['BRIX AI: AI answer', 'And change its colour?', 'BRIX AI: AI answer']);
 });
 
-test('chats BRIX AI answers never reach the dashboard', async () => {
-  const { sent, deps } = setup();
-  for (const body of ['How do I add a free gift?', 'And change its colour?']) {
-    await chat.merchantSend(SHOP, { body }, deps);
-    assert.equal((await chat.aiAnswer(SHOP, deps)).sender, 'ai');
-  }
-  assert.equal(sent.length, 0);
+test('hand-offs (BRIX AI or "Talk to a person") add a note to the ticket, nothing is sent twice', async () => {
+  const { sent, deps } = setup(async () => '[TEAM] The team will help with billing.');
+  await chat.merchantSend(SHOP, { body: 'Why was I charged twice?' }, deps);
+  await chat.aiAnswer(SHOP, deps); // [TEAM] = hand to the team
+  await settle();
+  const all = sent.map((x) => x.message).join('\n\n');
+  assert.equal((all.match(/Why was I charged twice/g) || []).length, 1);
+  assert.match(sent[sent.length - 1].message, /^Handed to the team: /);
+
+  const n = sent.length;
+  await chat.merchantSend(SHOP, { body: 'It was order #1042' }, deps);
+  await settle();
+  assert.equal(sent[n].message, 'It was order #1042');
+  await chat.merchantAskTeam(SHOP, deps);
+  await settle();
+  assert.match(sent[n + 1].message, /^Handed to the team: /);
+  assert.equal(sent.length, n + 2);
 });
 
 test('AI off: every merchant message goes to the dashboard', async () => {
   const { sent, deps } = setup();
   await chat.saveChatSettings({ aiEnabled: false }, deps);
   await chat.merchantSend(SHOP, { body: 'one' }, deps);
+  await settle();
   await chat.merchantSend(SHOP, { body: 'two' }, deps);
-  assert.deepEqual(sent.map((s) => s.message), ['one', 'two']);
+  await settle();
+  assert.match(sent[0].message, /^Store details\nStore: demo\.myshopify\.com\n\nMerchant: one$/);
+  assert.equal(sent[1].message, 'two');
 });
 
-test('after "Hand back to AI", the next hand-off sends only what came after the team reply', async () => {
-  const { sent, deps } = setup();
+test('team replies are not sent back; a failed post is retried with the next message', async () => {
+  const { db, sent, deps } = setup();
+  let up = false;
+  deps.forward = async (conv, message) => { if (!up) return false; sent.push({ conv, message }); return true; };
   await chat.merchantSend(SHOP, { body: 'First question' }, deps);
-  await chat.merchantAskTeam(SHOP, deps);
+  await settle();
+  assert.equal(sent.length, 0, 'dashboard down');
   const conv = await chat.findConversation(SHOP, deps);
   await chat.teamReply(conv.id, { body: 'Sorted it for you.', author: 'Asha' }, deps);
+  up = true;
   await chat.teamUpdate(conv.id, { aiPaused: false }, deps);
   await chat.merchantSend(SHOP, { body: 'Second question' }, deps);
-  await chat.aiAnswer(SHOP, deps);
-  await chat.merchantAskTeam(SHOP, deps);
-  assert.equal(sent.length, 2);
-  assert.doesNotMatch(sent[1].message, /First question|Sorted it/);
-  assert.match(sent[1].message, /^Merchant: Second question\n\nBRIX AI: AI answer\n\nNote: /);
+  await settle();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].message, /Merchant: First question\n\nMerchant: Second question$/, 'the failed one comes along');
+  assert.doesNotMatch(sent[0].message, /Sorted it/);
+  assert.equal(db.t.conv[0].dash_sent_id, db.t.msgs[db.t.msgs.length - 1].id);
+});
+
+test('two sends at once never post a message twice', async () => {
+  const { sent, deps } = setup();
+  await chat.saveChatSettings({ aiEnabled: false }, deps);
+  await Promise.all([chat.merchantSend(SHOP, { body: 'a' }, deps), chat.merchantSend(SHOP, { body: 'b' }, deps)]);
+  await settle();
+  const all = sent.map((x) => x.message).join('\n');
+  assert.equal((all.match(/\ba\b/g) || []).length, 1);
+  assert.equal((all.match(/\bb\b/g) || []).length, 1);
+});
+
+test('no dashboard key: nothing is sent and the chat works', async () => {
+  const db = fakeDb();
+  const deps = { db, llm: async () => 'AI answer', now: () => NOW };
+  delete process.env.BRIX_DASHBOARD_KEY;
+  await chat.merchantSend(SHOP, { body: 'Hello' }, deps);
+  assert.equal((await chat.aiAnswer(SHOP, deps)).sender, 'ai');
+  await settle();
+  assert.equal(db.t.conv[0].dash_sent_id, 0);
+});
+
+test('existing tables get the links and dash_sent_id columns once', async () => {
+  const { db, deps } = setup();
+  await chat.merchantSend(SHOP, { body: 'hi' }, deps);
+  assert.deepEqual(db.t.alters, [
+    'ALTER TABLE `support_chat_messages` ADD COLUMN links TEXT NULL',
+    'ALTER TABLE `support_chat_conversations` ADD COLUMN dash_sent_id BIGINT NOT NULL DEFAULT 0',
+  ]);
 });
 
 test('forwardChat: posts the ticket with the key; off without a key; never throws', async () => {
@@ -234,4 +271,75 @@ test('the webhook route needs no Shopify session', () => {
   assert.doesNotMatch(src, /authenticate|shopify\.server/);
   assert.match(src, /handleDashboardWebhook\(raw, request\.headers\.get\('x-brix-signature'\)/);
   assert.match(src, /deliveryId: request\.headers\.get\('x-brix-delivery'\)/);
+});
+
+test('webhook: a reply with buttons is saved and returned with the messages', async () => {
+  const { db, deps } = setup();
+  await chat.merchantSend(SHOP, { body: 'Can we talk?' }, deps);
+  const conv = await chat.findConversation(SHOP, deps);
+  const raw = JSON.parse(replied(dash.conversationRef(conv.id), { body: 'Book a slot here.' }));
+  raw.data.message.buttons = [
+    { label: '  Schedule a call  ', url: 'https://calendly.com/brix/30min' },
+    { label: 'x'.repeat(60), url: 'http://thebrix.io/help' },
+    { label: 'Bad', url: 'javascript:alert(1)' },
+    { label: 'Also bad', url: 'JAVASCRIPT:alert(1)' },
+    { label: 'Data', url: 'data:text/html,<b>x</b>' },
+    { label: '', url: 'https://thebrix.io/empty-label' },
+    { label: 'Third', url: 'https://thebrix.io/3' },
+    { label: 'Fourth', url: 'https://thebrix.io/4' },
+  ];
+  const body = JSON.stringify(raw);
+  process.env.BRIX_DASHBOARD_WEBHOOK_SECRET = SECRET;
+  try {
+    assert.deepEqual(await dash.handleDashboardWebhook(body, sign(body), { deliveryId: raw.id, deps }), { status: 200, body: { ok: true } });
+  } finally {
+    delete process.env.BRIX_DASHBOARD_WEBHOOK_SECRET;
+  }
+  const expected = [
+    { label: 'Schedule a call', url: 'https://calendly.com/brix/30min' },
+    { label: 'x'.repeat(40), url: 'http://thebrix.io/help' },
+    { label: 'Third', url: 'https://thebrix.io/3' },
+  ];
+  const row = db.t.msgs.find((m) => m.sender === 'team');
+  assert.deepEqual(JSON.parse(row.links), expected, 'at most 3, javascript:/data:/no label dropped, labels 40 chars');
+
+  const view = await chat.getMerchantChat(SHOP, {}, deps);
+  const team = view.messages.find((m) => m.sender === 'team');
+  assert.deepEqual(team.links, expected);
+  // The poll (messages after an id) returns them too.
+  const polled = await chat.getMerchantChat(SHOP, { after: team.id - 1 }, deps);
+  assert.deepEqual(polled.messages[0].links, expected);
+  // The merchant's own message is unchanged: no links key.
+  assert.equal('links' in view.messages[0], false);
+});
+
+test('webhook: a reply with only a javascript: button, or none, keeps the message as before', async () => {
+  const { db, deps } = setup();
+  await chat.merchantSend(SHOP, { body: 'Hi' }, deps);
+  const conv = await chat.findConversation(SHOP, deps);
+  const ref = dash.conversationRef(conv.id);
+  process.env.BRIX_DASHBOARD_WEBHOOK_SECRET = SECRET;
+  try {
+    for (const buttons of [[{ label: 'Click', url: 'javascript:alert(document.cookie)' }], [], undefined, 'nope']) {
+      const raw = JSON.parse(replied(ref, { body: 'Plain reply' }));
+      if (buttons !== undefined) raw.data.message.buttons = buttons;
+      const body = JSON.stringify(raw);
+      assert.equal((await dash.handleDashboardWebhook(body, sign(body), { deliveryId: raw.id, deps })).status, 200);
+    }
+  } finally {
+    delete process.env.BRIX_DASHBOARD_WEBHOOK_SECRET;
+  }
+  const rows = db.t.msgs.filter((m) => m.sender === 'team');
+  assert.equal(rows.length, 4);
+  assert.ok(rows.every((r) => r.links === null), 'nothing stored');
+  const view = await chat.getMerchantChat(SHOP, {}, deps);
+  for (const m of view.messages.filter((x) => x.sender === 'team')) {
+    assert.deepEqual(Object.keys(m).sort(), ['at', 'author', 'body', 'id', 'sender'], 'same shape as before');
+  }
+});
+
+test('cleanLinks: http(s) only, 3 at most, labels trimmed to 40', async () => {
+  const { cleanLinks } = await import('../../app/utils/support-chat.shared.js');
+  assert.deepEqual(cleanLinks(null), []);
+  assert.deepEqual(cleanLinks([{ label: 'A', url: ' https://a.test ' }, { label: 'B', url: 'ftp://b.test' }, { label: 'C', url: 'https://' }, { label: 'D', url: '//d.test' }, null, 'x']), [{ label: 'A', url: 'https://a.test' }]);
 });

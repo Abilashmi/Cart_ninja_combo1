@@ -132,6 +132,34 @@ async function open({ settings = SETTINGS, conversation = null, messages = [], v
   await page.close();
 }
 
+// 2b) A team reply with link buttons (Partner Dashboard): buttons under that reply only, opening in a new tab.
+{
+  const { page, errors } = await open({
+    conversation: { id: 1, status: 'open', needsTeam: false, unread: 0 },
+    messages: [
+      { id: 1, sender: 'merchant', author: '', body: 'Can we get on a call?', at: '2026-11-13 09:00:00' },
+      { id: 2, sender: 'team', author: 'Priya', body: 'Sure, pick a time.', at: '2026-11-13 09:10:00', links: [
+        { label: 'Schedule a call', url: 'https://calendly.com/brix/30min' },
+        { label: '<b>Help</b> centre', url: 'https://thebrix.io/help' },
+        { label: 'Sneaky', url: 'javascript:alert(1)' },
+      ] },
+      { id: 3, sender: 'team', author: 'Priya', body: 'No buttons on this one.', at: '2026-11-13 09:11:00' },
+    ],
+  });
+  await page.locator('.bxsc-launch').click();
+  await page.locator('.bxsc-msg.team').first().waitFor();
+  const links = page.locator('.bxsc-msg.team').nth(0).locator('a.bxsc-link');
+  const info = await links.evaluateAll((as) => as.map((a) => ({ text: a.textContent, html: a.innerHTML, href: a.getAttribute('href'), target: a.target, rel: a.rel })));
+  check('team reply: two buttons, javascript: dropped', info.length === 2, JSON.stringify(info));
+  check('buttons open in a new tab with noopener noreferrer', info.every((l) => l.target === '_blank' && l.rel === 'noopener noreferrer') && info[0].href === 'https://calendly.com/brix/30min', JSON.stringify(info));
+  check('label is text, never HTML', info[1]?.text === '<b>Help</b> centre' && !info[1]?.html.includes('<b>'), JSON.stringify(info[1]));
+  check('a reply without buttons has no button row', (await page.locator('.bxsc-msg.team').nth(1).locator('.bxsc-links').count()) === 0);
+  check('the merchant\'s message has no button row', (await page.locator('.bxsc-msg.me .bxsc-links').count()) === 0);
+  await page.locator('.bxsc-msg.team').nth(0).screenshot({ path: path.join(shotDir, 'team-reply-buttons.png') });
+  check('no page errors (buttons)', errors.length === 0, errors.join(' | '));
+  await page.close();
+}
+
 // 3) Chat switched off in the panel: nothing at all.
 {
   const { page, errors } = await open({ settings: { ...SETTINGS, enabled: false } });
