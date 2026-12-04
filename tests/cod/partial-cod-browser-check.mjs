@@ -28,9 +28,19 @@ const check = (name, ok, detail = '') => { results.push({ name, ok }); console.l
 
 const browser = await chromium.launch();
 
-async function run({ partialCod, partialAnswer, quoteFor = quote, configExtra = {} }) {
+async function run({ partialCod, partialAnswer, quoteFor = quote, configExtra = {}, track = false }) {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
   const posted = [];
+  // Tracking: the theme's own gtag / fbq, recorded in Node (the page leaves for checkout).
+  const tracked = [];
+  if (track) {
+    await page.exposeFunction('__rec', (tag, args) => { tracked.push({ tag, args }); });
+    await page.addInitScript(() => {
+      window.gtag = function () { window.__rec('ga', [].slice.call(arguments)); };
+      window.fbq = function () { window.__rec('fb', [].slice.call(arguments)); };
+      window.fbq.getState = function () { return { pixels: [{ id: '123456789012345' }] }; };
+    });
+  }
   let checkoutUrl = null;
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
@@ -74,12 +84,12 @@ async function run({ partialCod, partialAnswer, quoteFor = quote, configExtra = 
   await inSheet('#cod-pin').fill('600004');
   await page.waitForFunction(() => document.querySelector('[data-brix-cod-sheet]').shadowRoot.querySelector('#cod-city').value === 'Chennai');
   await inSheet('button[type="submit"]').click();
-  try { await inSheet('.tot').waitFor({ timeout: 8000 }); } catch (e) {
+  try { await inSheet('.rows').waitFor({ timeout: 8000 }); } catch (e) {
     console.log('DEBUG view text:', (await inSheet('.sh').textContent()).replace(/\s+/g, ' ').slice(0, 600), '| posted:', JSON.stringify(posted.map((p) => p.endpoint)));
     throw e;
   }
   await page.waitForTimeout(250);
-  return { page, inSheet, posted, errors, getCheckout: () => checkoutUrl };
+  return { page, inSheet, posted, errors, tracked, getCheckout: () => checkoutUrl };
 }
 
 // 1) Partial COD on: two choices, COD picked first; Part payment changes the rows and the button; hands off to Shopify checkout.
@@ -104,6 +114,7 @@ async function run({ partialCod, partialAnswer, quoteFor = quote, configExtra = 
   const req = posted.find((p) => p.endpoint === 'partial-cod');
   check('partial: asks the server for the code with the items and address (no amounts)', Boolean(req) && req.items[0].variantId === '11' && req.items[0].quantity === 2 && req.items[0].properties._brix_pack_id === '7' && req.address.pincode === '600004' && !('advance' in req) && !('total' in req));
   check('partial: no COD order placed', !posted.some((p) => p.endpoint === 'order'));
+  check('partial: sends the Meta context (consent, page) for the full-value event', req && req.track && req.track.consent && req.track.consent.marketing === true && /^https:\/\/shop\.test\//.test(req.track.pageUrl), JSON.stringify(req && req.track));
   const url = getCheckout();
   const q = url ? url.searchParams : new URLSearchParams();
   check('checkout: a cart link for exactly these items', url && url.pathname === '/cart/11:2', url && url.pathname);
@@ -192,11 +203,90 @@ async function run({ partialCod, partialAnswer, quoteFor = quote, configExtra = 
   await page.close();
 }
 
+// 4) AddPaymentInfo: where Partial COD is offered it waits for the shopper's
+// choice, and a Part payment sends it to GA4 only (Shopify checkout sends Meta
+// its own, so Meta would count two).
+{
+  const trackingOn = { tracking: { ga4Id: 'G-TEST123', metaPixelId: '123456789012345', metaContentId: 'shopify', dataLayer: false } };
+  const partialCod = { mode: 'fixed', amount: 50, percent: 10, minOrder: 0, maxOrder: 0 };
+  const fbNames = (t) => t.filter((e) => e.tag === 'fb' && /^trackSingle/.test(e.args[0])).map((e) => e.args[2]);
+  const gaNames = (t) => t.filter((e) => e.tag === 'ga' && e.args[0] === 'event').map((e) => e.args[1]);
+
+  {
+    const { page, inSheet, tracked, errors } = await run({ partialCod, partialAnswer: { ok: true, body: { code: 'PCTESTCODE04', advance: 50, balance: 2648, total: 2698, currency: 'INR' } }, configExtra: trackingOn, track: true });
+    check('track, Partial COD offered: no AddPaymentInfo when review opens', !fbNames(tracked).includes('AddPaymentInfo') && !gaNames(tracked).includes('add_payment_info'), JSON.stringify(fbNames(tracked)));
+    await inSheet('button.pay[data-mode="partial"]').click();
+    await inSheet('[name="policy"]').check();
+    await inSheet('button[type="submit"]').click();
+    await page.waitForURL(/\/cart\//, { timeout: 5000 });
+    check('track, Part payment: Meta gets no AddPaymentInfo (Shopify checkout sends it)', !fbNames(tracked).includes('AddPaymentInfo') && fbNames(tracked).includes('InitiateCheckout'), JSON.stringify(fbNames(tracked)));
+    check('track, Part payment: GA4 still gets add_payment_info', gaNames(tracked).includes('add_payment_info'), JSON.stringify(gaNames(tracked)));
+    check('track, Part payment: no page errors', errors.length === 0, errors.join('; '));
+    await page.close();
+  }
+  {
+    const { page, inSheet, tracked, errors } = await run({ partialCod, partialAnswer: { ok: true, body: {} }, configExtra: trackingOn, track: true });
+    await inSheet('[name="policy"]').check();
+    await inSheet('button[type="submit"]').click();
+    await page.waitForTimeout(600);
+    const fb = fbNames(tracked);
+    check('track, COD picked where Partial COD is offered: Meta gets AddPaymentInfo, then Purchase', fb.indexOf('AddPaymentInfo') !== -1 && fb.indexOf('AddPaymentInfo') < fb.indexOf('Purchase') && fb.filter((n) => n === 'AddPaymentInfo').length === 1, JSON.stringify(fb));
+    check('track, COD picked: GA4 add_payment_info once', gaNames(tracked).filter((n) => n === 'add_payment_info').length === 1, JSON.stringify(gaNames(tracked)));
+    check('track, COD picked: no page errors', errors.length === 0, errors.join('; '));
+    await page.close();
+  }
+  {
+    const { page, tracked, errors } = await run({ partialCod: null, partialAnswer: { ok: true, body: {} }, configExtra: trackingOn, track: true });
+    check('track, no Partial COD: AddPaymentInfo as soon as review opens (as before)', fbNames(tracked).includes('AddPaymentInfo') && gaNames(tracked).includes('add_payment_info'), JSON.stringify(fbNames(tracked)));
+    check('track, no Partial COD: no page errors', errors.length === 0, errors.join('; '));
+    await page.close();
+  }
+}
+
 // 3) Partial COD off, or not offered for this total: the popup is exactly as before.
 for (const [name, partialCod] of [['off', null], ['order above its maximum', { mode: 'fixed', amount: 50, percent: 10, minOrder: 0, maxOrder: 2000 }]]) {
   const { page, inSheet, errors } = await run({ partialCod, partialAnswer: { ok: true, body: {} } });
   check(`${name}: one Cash on Delivery card, no choices`, (await inSheet('button.pay').count()) === 0 && (await inSheet('.pay').count()) === 1 && (await inSheet('button[type="submit"]').textContent()).includes('Place COD order'));
   check(`${name}: no page errors`, errors.length === 0, errors.join('; '));
+  await page.close();
+}
+
+// 4) "Pay full amount online": the server's quote says when it's offered.
+{
+  const { page, inSheet, posted, errors, getCheckout } = await run({
+    partialCod: { mode: 'fixed', amount: 50, percent: 10, minOrder: 0, maxOrder: 0 },
+    partialAnswer: { ok: true, body: {} },
+    quoteFor: { ...quote, codFee: 40, total: 2738, fullPay: { offered: true, only: false } },
+    configExtra: { allowCoupons: true, prepaidNudgeText: 'Pay online and save' },
+  });
+  const full = 'button.pay[data-mode="full"]';
+  check('full: three choices, Cash on Delivery picked first', (await inSheet('button.pay').count()) === 3 && (await inSheet('button.pay[data-mode="cod"]').getAttribute('aria-pressed')) === 'true');
+  check('full: the old "Pay online" nudge is not repeated', (await inSheet('.nud').count()) === 0);
+  await inSheet(full).click();
+  const rows = (await inSheet('.rows').textContent()).replace(/\s+/g, ' ');
+  check('full: no COD fee or COD total; the total is left to checkout', !/Pay on delivery|2,738|COD|fee/i.test(rows) && /final total is shown at checkout/.test(rows), rows);
+  check('full: button reads "Pay online"', (await inSheet('button[type="submit"]').textContent()).trim() === 'Pay online');
+  await inSheet('[name="policy"]').uncheck();
+  await inSheet('button[type="submit"]').click();
+  check('full: the terms are needed first', !getCheckout() && (await inSheet('[data-err]').textContent()).includes('Terms'));
+  await inSheet('[name="policy"]').check();
+  await Promise.all([page.waitForURL(/\/cart\//), inSheet('button[type="submit"]').click()]);
+  check('full: goes to the normal checkout for these items', getCheckout()?.pathname === '/cart/11:2', getCheckout()?.href);
+  check('full: no COD order and no part payment code', !posted.some((p) => p.endpoint === 'order' || p.endpoint === 'partial-cod'));
+  check('full: no page errors', errors.length === 0, errors.join('; '));
+  await page.close();
+}
+{
+  const { page, inSheet, errors, getCheckout } = await run({
+    partialCod: { mode: 'fixed', amount: 50, percent: 10, minOrder: 0, maxOrder: 0, only: true },
+    partialAnswer: { ok: true, body: {} },
+    quoteFor: { ...quote, fullPay: { offered: true, only: true } },
+  });
+  check('full only: one full payment card, no COD or Part payment', (await inSheet('button.pay').count()) === 0 && (await inSheet('.pay').count()) === 1 && (await inSheet('.pay').textContent()).includes('Pay full amount online'));
+  await inSheet('[name="policy"]').check();
+  await Promise.all([page.waitForURL(/\/cart\//), inSheet('button[type="submit"]').click()]);
+  check('full only: goes to checkout', getCheckout()?.pathname === '/cart/11:2');
+  check('full only: no page errors', errors.length === 0, errors.join('; '));
   await page.close();
 }
 

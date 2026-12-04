@@ -10,7 +10,8 @@ import { comboCollectionHandles, createComboWeightCore, isWeightCombo, normalize
 import { createQuickShopKit } from '../utils/combo-quickshop.shared.js';
 import { storefrontWeightPricing } from './combo-weight-shopify.server';
 import { loadVariantStock, pageVariantIds } from './combo-stock.server';
-import { loadCollectionMembers } from './collection-members.server';
+import { loadCollectionMembers, productsInCollections } from './collection-members.server';
+import { getCodSettingsWithRuntime } from './cod.server';
 import { loadActiveDiscounts, loadBoxCollection, loadClassicCollection, loadCollections, loadExtraProducts } from './combo-page-products.server';
 import { createSwrCache } from './swr-cache.server';
 
@@ -32,6 +33,26 @@ const productCache = createSwrCache({ freshMs: 10 * MIN, staleMs: 6 * 60 * MIN, 
 const stockCache = createSwrCache({ freshMs: 90_000, staleMs: 30 * MIN, max: 300, label: 'combo-stock' });
 const membersCache = createSwrCache({ freshMs: 10 * MIN, staleMs: 6 * 60 * MIN, max: 300, label: 'combo-members' });
 const shopCache = createSwrCache({ freshMs: 10 * MIN, staleMs: 6 * 60 * MIN, max: 500, label: 'combo-shop' });
+// The prepaid discount's left-out collections and which page products are in
+// them: short-lived, so a change in COD → Customize reaches pages soon.
+const prepaidCache = createSwrCache({ freshMs: MIN, staleMs: 30 * MIN, max: 300, label: 'combo-prepaid' });
+
+// { collections: [numeric id], productIds: [Product gid] }: the collections
+// left out of the prepaid discount (as last synced with Shopify) and the page
+// products in any of them. Checkout leaves those lines out of the prepaid
+// discount, so the page's {prepaid_price} / {saving} must too. The storefront
+// compares `collections` with the live offer's list and shows no saving when
+// they differ or this is null (unknown).
+async function prepaidLeftOut(admin, shop, productIds) {
+  const { runtime } = await getCodSettingsWithRuntime(shop);
+  const collections = (Array.isArray(runtime?.prepaid?.excludedCollections) ? runtime.prepaid.excludedCollections : [])
+    .map((id) => String(id).split('/').pop())
+    .filter((id) => /^\d+$/.test(id));
+  if (!collections.length) return { collections: [], productIds: [] };
+  const inThem = await productsInCollections(admin, { collectionIds: collections, productIds });
+  if (inThem === null) throw new Error('prepaid left-out membership unknown');
+  return { collections, productIds: inThem };
+}
 
 // A cached load, or `fallback` when it fails with nothing cached.
 async function cached(cache, key, loader, fallback, what) {
@@ -143,7 +164,8 @@ export async function loadComboPageDataForRow(shop, row) {
   // not its product ids, so a collection refresh never makes a shopper wait.
   const pageKey = `${shop}:${allHandles.join(',')}:${extraIds.join(',')}`;
   const filterHandles = box ? quickShopKit.memberHandles(config) : [];
-  const [stock, collectionMembers, weightPricing] = await Promise.all([
+  const pageProductIds = [...new Set(Object.values(productsByHandle).flat().map((p) => p.id))];
+  const [stock, collectionMembers, weightPricing, prepaid] = await Promise.all([
     cached(stockCache, pageKey, () => loadVariantStock(admin, pageVariantIds(productsByHandle)), null, 'stock limits skipped'),
     filterHandles.length
       ? cached(membersCache, `${pageKey}:${filterHandles.join(',')}`, async () => {
@@ -159,6 +181,7 @@ export async function loadComboPageDataForRow(shop, row) {
     isWeightCombo(config)
       ? storefrontWeightPricing({ shop, admin, templateId: row.id, active: Number(row.is_active) === 1 || row.is_active === true, config, productsByHandle })
       : null,
+    cached(prepaidCache, pageKey, () => prepaidLeftOut(admin, shop, pageProductIds), null, 'prepaid left-out collections skipped'),
   ]);
   // On copies: the cached products are shared by every request.
   if (stock) {
@@ -182,5 +205,5 @@ export async function loadComboPageDataForRow(shop, row) {
     console.warn(`[ComboPage] ${shop} template ${row.id}: ${ms} ms for ${count} products`);
   }
 
-  return { templateId: row.id, templateName, config, collections, productsByHandle, collectionNameMap, collectionImageMap, collectionMembers, shop, activeDiscounts, weightPricing };
+  return { templateId: row.id, templateName, config, collections, productsByHandle, collectionNameMap, collectionImageMap, collectionMembers, shop, activeDiscounts, weightPricing, prepaidLeftOut: prepaid };
 }

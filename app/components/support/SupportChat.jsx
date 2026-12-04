@@ -35,7 +35,21 @@ function TeamLinks({ links }) {
   );
 }
 
+// Book a demo with the BRIX team (Calendly), under the greeting in the bubble and in the chat.
+const DEMO_URL = 'https://calendly.com/d/d3rx-t58-th3/brix-product-demo';
+function DemoLink({ t }) {
+  return (
+    <div className="bxsc-demo">
+      <span>{t('admin.chat.demo_line')}</span>
+      <div className="bxsc-links">
+        <a className="bxsc-link" href={DEMO_URL} target="_blank" rel="noopener noreferrer">{t('admin.chat.demo')}</a>
+      </div>
+    </div>
+  );
+}
+
 const CSS = `
+.bxsc-demo{margin-top:8px;font-size:13px;color:#374151}
 .bxsc-launch{position:fixed;right:20px;bottom:var(--brix-sidekick-space,80px);z-index:9990;display:flex;align-items:center;gap:8px;border:0;cursor:pointer;background:#111;color:#fff;font:600 14px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;border-radius:999px;padding:12px 18px 12px 14px;box-shadow:0 8px 24px rgba(15,23,42,.25);transition:transform .15s}
 .bxsc-launch:hover{transform:translateY(-2px)}
 .bxsc-launch.round{width:52px;height:52px;padding:0;justify-content:center}
@@ -237,7 +251,7 @@ export default function SupportChat() {
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
             </button>
           </div>
-          <div className="bxsc-bubble"><strong>{settings.launcherText}</strong>{settings.greeting}</div>
+          <div className="bxsc-bubble"><strong>{settings.launcherText}</strong>{settings.greeting}<DemoLink t={t} /></div>
           <button type="button" className="bxsc-teaser-go" onClick={() => setOpen(true)}>{t('admin.chat.start')}</button>
         </aside>
       )}
@@ -260,7 +274,7 @@ export default function SupportChat() {
             </button>
           </header>
           <div className="bxsc-body" ref={bodyRef} aria-live="polite">
-            <div className="bxsc-msg them"><span>{settings.aiEnabled ? t('admin.chat.ai_label') : settings.teamName}</span><p>{settings.greeting}</p></div>
+            <div className="bxsc-msg them"><span>{settings.aiEnabled ? t('admin.chat.ai_label') : settings.teamName}</span><p>{settings.greeting}</p><DemoLink t={t} /></div>
             {messages.map((m) => (m.sender === 'system'
               ? <div key={m.id} className="bxsc-note">{m.body}</div>
               : (

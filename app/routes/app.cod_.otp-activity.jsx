@@ -8,7 +8,7 @@ import { boundary } from '@shopify/shopify-app-react-router/server';
 import { Page, Card, BlockStack, InlineStack, Text, Banner, Button, ButtonGroup, Box, Divider } from '@shopify/polaris';
 import { authenticate } from '../shopify.server';
 import { getOtpWalletLedger, getShopTimezone, OTP_WALLET_TYPES } from '../services/cod.server';
-import { otpWalletOn, otpWalletRechargeOn } from '../services/cod-sms.server';
+import { otpWalletOn } from '../services/cod-sms.server';
 
 const PAGE_SIZE = 25;
 
@@ -16,10 +16,10 @@ const FILTERS = [
   { id: '', label: 'All' },
   { id: 'debit', label: 'Codes sent' },
   { id: 'refund', label: 'Refunds' },
-  { id: 'credit', label: 'Money added' },
+  { id: 'credit', label: 'Credits added' },
 ];
 
-const LABELS = { debit: 'OTP sent', refund: 'OTP not sent, refunded', credit: 'Money added' };
+const LABELS = { debit: 'OTP sent', refund: 'OTP not sent, refunded', credit: 'Credits added' };
 // A credit's own note ("Free credit from BRIX") names it, except a paid recharge.
 const labelOf = (e) => (e.type === 'credit' && e.note && e.note !== 'Recharge' ? e.note : LABELS[e.type] || e.note || e.type);
 
@@ -47,8 +47,6 @@ export async function loader({ request }) {
     ]);
     return {
       available: true, type, beforeId, ...ledger,
-      // Same switch as the wallet card's "Add money" (app.cod_.customize.jsx).
-      rechargeOn: otpWalletRechargeOn(shop),
       entries: ledger.entries.map((e) => ({ ...e, when: shopTime(e.atMs, timeZone) })),
     };
   } catch (error) {
@@ -153,8 +151,8 @@ export default function OtpActivityPage() {
     <Page
       backAction={{ content: 'Customize COD', onAction: back }}
       title="OTP activity"
-      subtitle="Every code sent, refund and recharge of your OTP wallet."
-      primaryAction={data.rechargeOn ? { content: 'Recharge', onAction: back } : undefined}
+      subtitle="Every code sent, refund and credit bought for your OTP wallet."
+      primaryAction={{ content: 'Buy credits', onAction: back }}
     >
       <BlockStack gap="400">
         {data.error && <Banner tone="critical">The OTP wallet could not be loaded. Reload the page.</Banner>}

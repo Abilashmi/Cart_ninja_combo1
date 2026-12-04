@@ -1,14 +1,17 @@
+/* global globalThis */
 // Run with: node --import ./tests/packs/register.mjs --test tests/cod/partial-cod.test.mjs
 // Partial COD: the advance/balance split, the one-time code (fake Admin API),
 // and finishing the order on orders/create (fake Admin API + fake DB).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import crypto from 'node:crypto';
 
 const { partialCodSplit, sanitizePartialCod, DEFAULT_PARTIAL_COD, partialCodTagAmount } = await import('../../app/utils/partial-cod.shared.js');
 const { codPriceValues, fillPriceTags, hasPriceTags } = await import('../../app/utils/price-tags.shared.js');
 const { sanitizeCodSettings } = await import('../../app/utils/cod.shared.js');
 const { createPartialCod, completePartialCodOrder } = await import('../../app/services/partial-cod.server.js');
+const { metaPartialCodPayload, sendPartialCodMetaEvent, PARTIAL_COD_META_EVENT } = await import('../../app/services/cod-tracking.server.js');
 
 const NOW = Date.parse('2026-11-13T10:00:00Z');
 const fixedRandom = () => Buffer.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
@@ -99,8 +102,8 @@ function fakeDb() {
       if (/^CREATE TABLE/.test(sql.trim())) return [{}];
       if (/^ALTER TABLE partial_cod_orders/.test(sql.trim())) return [{}];
       if (/^INSERT INTO partial_cod_orders/.test(sql)) {
-        const [code, shop, expected, advance, currency, customerName = null, pincode = null, surface = null] = params;
-        rows.set(code, { code, shop, expected_total: String(expected), advance: String(advance), currency, status: 'created', customer_name: customerName, pincode, surface, created_ts: 1763100000 });
+        const [code, shop, expected, advance, currency, customerName = null, pincode = null, surface = null, trackJson = null] = params;
+        rows.set(code, { code, shop, expected_total: String(expected), advance: String(advance), currency, status: 'created', customer_name: customerName, pincode, surface, track_json: trackJson, created_ts: 1763100000 });
         return [{ affectedRows: 1 }];
       }
       if (/UNIX_TIMESTAMP\(created_at\)/.test(sql)) {
@@ -125,9 +128,15 @@ function fakeDb() {
       }
       if (/SET status = 'failed'/.test(sql)) {
         const [paid, error, code] = params;
-        Object.assign(rows.get(code), { status: 'failed', paid, error });
+        Object.assign(rows.get(code), { status: 'failed', paid, error, ...(/track_json = NULL/.test(sql) ? { track_json: null } : {}) });
         return [{ affectedRows: 1 }];
       }
+      if (/SET meta_status = \?, track_json = NULL/.test(sql)) {
+        const [status, code] = params;
+        Object.assign(rows.get(code), { meta_status: status, track_json: null });
+        return [{ affectedRows: 1 }];
+      }
+      if (/SET track_json = NULL WHERE shop = \? AND status = 'created'/.test(sql)) return [{ affectedRows: 0 }];
       throw new Error(`fakeDb: unexpected SQL ${sql.slice(0, 60)}`);
     },
   };
@@ -258,4 +267,124 @@ test('COD dashboard: Partial COD orders listed with what was paid and what is le
   assert.equal(stats.partialCount, 2);
   assert.equal(stats.toCollect, 598, 'only the balance is still to collect');
   assert.equal(stats.collected, 500);
+});
+
+/* ───────────── Meta: the order's full value (cod-tracking.server.js) ───────────── */
+
+const TRACK = { fbp: 'fb.1.1763100000000.123456789', fbc: 'fb.1.1763100000000.AbCdEf', consent: { analytics: true, marketing: true }, pageUrl: 'https://shop.test/products/pendant' };
+const META_SETTINGS = { ...SETTINGS, tracking: { metaPixelId: '123456789012345', metaContentId: 'shopify' } };
+const FULL_ORDER = {
+  ...ORDER, email: 'Asha@Example.com',
+  shipping_address: { first_name: 'Asha', last_name: 'K', city: 'Chennai', province: 'Tamil Nadu', zip: '600001', phone: '+91 98765 43210' },
+  line_items: [{ product_id: 1, variant_id: 41, quantity: 2, price: '1599.00', sku: 'PEN-1' }],
+};
+
+async function codeWithTrack(track = TRACK, settings = META_SETTINGS) {
+  const db = fakeDb();
+  await createPartialCod(fakeAdmin(), {
+    shop: 'demo.myshopify.com', settings, lines: [{ variantId: '41', quantity: 2 }], address: ADDRESS, surface: 'product',
+    db, now: NOW, random: fixedRandom, priceOrder: quoteOf(2698), track, clientIp: '203.0.113.9', userAgent: 'Mozilla/5.0 Test',
+  });
+  return db;
+}
+
+test('meta: the popup\'s context is kept only with a pixel and marketing consent', async () => {
+  const saved = JSON.parse((await codeWithTrack()).rows.get('PCABCDEFGHJK').track_json);
+  assert.equal(saved.track.fbp, TRACK.fbp);
+  assert.equal(saved.track.consent.marketing, true);
+  assert.equal(saved.clientIp, '203.0.113.9');
+  assert.equal(saved.userAgent, 'Mozilla/5.0 Test');
+  assert.equal((await codeWithTrack({ ...TRACK, consent: { analytics: true, marketing: false } })).rows.get('PCABCDEFGHJK').track_json, null, 'no marketing consent');
+  assert.equal((await codeWithTrack(TRACK, SETTINGS)).rows.get('PCABCDEFGHJK').track_json, null, 'no Meta pixel');
+  assert.equal((await codeWithTrack(null)).rows.get('PCABCDEFGHJK').track_json, null, 'an older popup sends none');
+});
+
+test('meta: once the balance is on, the full value goes to Meta and the context is cleared', async () => {
+  const db = await codeWithTrack();
+  const sent = [];
+  const result = await completePartialCodOrder('demo.myshopify.com', FULL_ORDER, {
+    getAdmin: async () => fakeAdmin(), db, retries: [],
+    trackOrder: async (args) => { sent.push(args); await db.execute('UPDATE partial_cod_orders SET meta_status = ?, track_json = NULL WHERE code = ? AND shop = ?', ['sent', args.row.code, args.shop]); return 'sent'; },
+  });
+  assert.equal(result.meta, 'sent');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].value, 2698, 'advance ₹50 + balance ₹2,648');
+  assert.equal(sent[0].advance, 50);
+  assert.equal(db.rows.get('PCABCDEFGHJK').track_json, null);
+  // orders/create again: nothing sent twice.
+  await completePartialCodOrder('demo.myshopify.com', FULL_ORDER, { getAdmin: async () => fakeAdmin(), db, retries: [], trackOrder: async () => { sent.push('again'); return 'sent'; } });
+  assert.equal(sent.length, 1);
+});
+
+test('meta: nothing sent when the balance could not be added, or nothing was saved', async () => {
+  const db = await codeWithTrack();
+  const sent = [];
+  const failing = fakeAdmin({ failOn: (op) => op === 'BrixPartialCodEditBegin' });
+  const result = await completePartialCodOrder('demo.myshopify.com', FULL_ORDER, { getAdmin: async () => failing, db, retries: [], trackOrder: async () => { sent.push(1); return 'sent'; } });
+  assert.equal(result.failed, true);
+  assert.equal(sent.length, 0);
+  assert.equal(db.rows.get('PCABCDEFGHJK').track_json, null, 'context cleared on failure');
+
+  const plain = await codeInDb();
+  const ok = await completePartialCodOrder('demo.myshopify.com', FULL_ORDER, { getAdmin: async () => fakeAdmin(), db: plain, retries: [], trackOrder: async () => { sent.push(1); return 'sent'; } });
+  assert.equal(ok.meta, undefined);
+  assert.equal(sent.length, 0, 'no saved context = no consent known = nothing sent');
+});
+
+test('meta: payload = custom PartialCodOrder event by default, Purchase only when the merchant says so', () => {
+  const saved = { track: TRACK, clientIp: '203.0.113.9', userAgent: 'Mozilla/5.0 Test' };
+  const body = metaPartialCodPayload({ settings: META_SETTINGS, secrets: { metaTestCode: 'TEST1' }, order: FULL_ORDER, value: 2698, advance: 50, currency: 'INR', saved, now: NOW });
+  const e = body.data[0];
+  assert.equal(e.event_name, PARTIAL_COD_META_EVENT);
+  assert.equal(e.event_name, 'PartialCodOrder');
+  assert.equal(e.event_id, 'brixpcod_7', 'its own id: never merged with, or mistaken for, the COD Purchase');
+  assert.equal(e.action_source, 'website');
+  assert.equal(e.event_source_url, TRACK.pageUrl);
+  assert.equal(e.custom_data.value, 2698);
+  assert.equal(e.custom_data.advance_paid, 50);
+  assert.equal(e.custom_data.order_id, '#1042');
+  assert.deepEqual(e.custom_data.content_ids, ['shopify_IN_1_41']);
+  assert.deepEqual(e.custom_data.contents, [{ id: 'shopify_IN_1_41', quantity: 2, item_price: 1599 }]);
+  assert.equal(e.custom_data.num_items, 2);
+  assert.equal(e.user_data.fbp, TRACK.fbp);
+  assert.equal(e.user_data.fbc, TRACK.fbc);
+  assert.equal(e.user_data.client_ip_address, '203.0.113.9');
+  assert.equal(e.user_data.client_user_agent, 'Mozilla/5.0 Test');
+  const sha = (v) => crypto.createHash('sha256').update(v).digest('hex');
+  assert.deepEqual(e.user_data.ph, [sha('919876543210')], 'phone hashed as 91 + 10 digits');
+  assert.deepEqual(e.user_data.em, [sha('asha@example.com')], 'email lower-cased and hashed');
+  assert.deepEqual(e.user_data.zp, [sha('600001')]);
+  assert.deepEqual(e.user_data.st, [sha('tn')]);
+  assert.equal(body.test_event_code, 'TEST1');
+  const asPurchase = metaPartialCodPayload({ settings: { tracking: { ...META_SETTINGS.tracking, partialCodPurchase: true } }, order: FULL_ORDER, value: 2698, advance: 50, currency: 'INR', saved, now: NOW });
+  assert.equal(asPurchase.data[0].event_name, 'Purchase');
+  assert.equal(asPurchase.test_event_code, undefined);
+});
+
+test('meta: send only with a pixel, a token and marketing consent; posts to the pixel\'s events', async () => {
+  const saved = { track: TRACK, clientIp: null, userAgent: null };
+  const args = { settings: META_SETTINGS, secrets: { metaCapiToken: 'EAAtoken' }, order: FULL_ORDER, value: 2698, advance: 50, currency: 'INR', saved, now: NOW };
+  assert.equal(await sendPartialCodMetaEvent({ ...args, secrets: {} }), 'off');
+  assert.equal(await sendPartialCodMetaEvent({ ...args, settings: SETTINGS }), 'off');
+  assert.equal(await sendPartialCodMetaEvent({ ...args, saved: { track: { ...TRACK, consent: { marketing: false } } } }), 'no_consent');
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => { calls.push({ url: String(url), body: JSON.parse(init.body) }); return new Response(JSON.stringify({ events_received: 1 }), { status: 200 }); };
+  try {
+    assert.equal(await sendPartialCodMetaEvent(args), 'sent');
+  } finally { globalThis.fetch = realFetch; }
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/123456789012345\/events\?access_token=EAAtoken$/);
+  assert.equal(calls[0].body.data[0].event_name, 'PartialCodOrder');
+  globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: 'bad token' } }), { status: 400 });
+  try {
+    assert.equal(await sendPartialCodMetaEvent(args), 'rejected');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('settings: "Send Partial COD orders to Meta as Purchase" is off by default', () => {
+  assert.equal(sanitizeCodSettings({}).tracking.partialCodPurchase, false);
+  assert.equal(sanitizeCodSettings({}, sanitizeCodSettings({})).tracking.partialCodPurchase, false);
+  assert.equal(sanitizeCodSettings({ tracking: { partialCodPurchase: true } }).tracking.partialCodPurchase, true);
+  assert.equal(sanitizeCodSettings({ tracking: { partialCodPurchase: 'yes' } }).tracking.partialCodPurchase, false);
 });

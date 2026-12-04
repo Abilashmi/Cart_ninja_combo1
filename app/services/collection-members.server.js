@@ -95,3 +95,42 @@ export async function loadCollectionMembers(admin, { handles, productIds }) {
   }
   return { ...members, ...collected };
 }
+
+/**
+ * Which of `productIds` (Product gids) are in any of `collectionIds`
+ * (numeric ids or gids), e.g. the collections left out of the prepaid
+ * discount. Resolves to the product gids, or null when Shopify couldn't be
+ * asked (the caller then treats every product as unknown).
+ */
+export async function productsInCollections(admin, { collectionIds, productIds }) {
+  const cols = unique(
+    (collectionIds || []).map((id) => (String(id).startsWith('gid://') ? String(id) : `gid://shopify/Collection/${id}`)),
+    (id) => /^gid:\/\/shopify\/Collection\/\d+$/.test(id),
+    50,
+  );
+  const ids = unique(productIds, (id) => PRODUCT_GID.test(id), MAX_PRODUCTS);
+  if (!cols.length || !ids.length) return [];
+  const perQuery = Math.max(10, Math.min(100, Math.floor(FIELDS_PER_QUERY / cols.length)));
+  const vars = ['$ids: [ID!]!', ...cols.map((_, i) => `$c${i}: ID!`)].join(', ');
+  const fields = cols.map((_, i) => `m${i}: inCollection(id: $c${i})`).join('\n');
+  const query = `query BrixPrepaidLeftOut(${vars}) {\n  nodes(ids: $ids) {\n    ... on Product {\n      id\n${fields}\n    }\n  }\n}`;
+  const batches = [];
+  for (let start = 0; start < ids.length; start += perQuery) batches.push(ids.slice(start, start + perQuery));
+  try {
+    const pages = await mapLimit(batches, 3, (batch) => {
+      const variables = { ids: batch };
+      cols.forEach((c, i) => { variables[`c${i}`] = c; });
+      return run(admin, query, variables);
+    });
+    const out = [];
+    for (const data of pages) {
+      for (const node of data.nodes || []) {
+        if (node?.id && cols.some((_, i) => node[`m${i}`] === true)) out.push(node.id);
+      }
+    }
+    return out;
+  } catch (e) {
+    console.error('[collection-members] prepaid left-out query failed:', e.message);
+    return null;
+  }
+}

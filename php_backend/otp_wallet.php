@@ -17,6 +17,8 @@ require_once __DIR__ . '/otp_sms_lib.php';
  *        server (otp_sms_lib.php): takes 50 paise, sends, gives it back when MSG91
  *        refuses. 402 wallet_empty under 50 paise; nothing is charged while the
  *        server has no BRIX_MSG91_* keys (sent: false, error: not_configured).
+ *   POST { action: 'purchase_credit', shop, amount_paise, ref: 'shopify:<id>', note? } -> { balance_paise, duplicate }
+ *        OTP codes bought on Shopify (one-time purchase Node confirmed as paid); once per ref.
  *   POST { action: 'grant',  shop, amount_paise, ref }       -> { balance_paise, duplicate }
  *        free credit from BRIX (max Rs 1,000 a call); the same ref never credits twice.
  *        Run by scripts/otp-wallet-grant.mjs.
@@ -89,6 +91,19 @@ if ($action === 'grant') {
     if (strpos($ref, 'grant:') !== 0) cod_fail(400, 'invalid_ref', 'A grant reference starts with grant:');
     otpw_run($pdo, function ($pdo) use ($shop, $amount, $ref) {
         $result = otpw_apply($pdo, $shop, 'credit', $amount, $ref, 'Free credit from BRIX');
+        cod_ok(['balance_paise' => $result['balance'], 'duplicate' => $result['duplicate']]);
+    });
+}
+
+// OTP credits the merchant bought on Shopify (one-time purchase, confirmed ACTIVE by
+// Node, otp-purchase.server.js). The ref (shopify:<purchase id>) credits once only.
+if ($action === 'purchase_credit') {
+    $ref = (string)($body['ref'] ?? '');
+    if (!preg_match('/^shopify:\d{1,20}$/', $ref)) cod_fail(400, 'invalid_ref', 'A purchase reference is shopify:<id>');
+    if ($amount > OTPW_MAX_PURCHASE_PAISE) cod_fail(400, 'invalid_amount', 'A purchase can add at most Rs ' . (OTPW_MAX_PURCHASE_PAISE / 100) . '.');
+    $note = mb_substr(trim((string)($body['note'] ?? '')), 0, 120);
+    otpw_run($pdo, function ($pdo) use ($shop, $amount, $ref, $note) {
+        $result = otpw_apply($pdo, $shop, 'credit', $amount, $ref, $note !== '' ? $note : 'OTP codes bought on Shopify');
         cod_ok(['balance_paise' => $result['balance'], 'duplicate' => $result['duplicate']]);
     });
 }

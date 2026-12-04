@@ -7,6 +7,7 @@ import {
 import { PrismaSessionStorage } from "@shopify/shopify-app-session-storage-prisma";
 import sessionDb from "./session-db.server";
 import { initScheduler } from "./services/scheduler.server";
+import { withExpiringOfflineTokens } from "./services/expiring-token.server";
 
 const shopify = shopifyApp({
   apiKey: process.env.SHOPIFY_API_KEY,
@@ -15,7 +16,11 @@ const shopify = shopifyApp({
   scopes: process.env.SCOPES?.split(","),
   appUrl: process.env.SHOPIFY_APP_URL || "",
   authPathPrefix: "/auth",
-  sessionStorage: new PrismaSessionStorage(sessionDb),
+  // Swaps tokens saved before expiringOfflineAccessTokens the first time they are loaded.
+  sessionStorage: withExpiringOfflineTokens(new PrismaSessionStorage(sessionDb), {
+    apiKey: process.env.SHOPIFY_API_KEY,
+    apiSecret: process.env.SHOPIFY_API_SECRET || "",
+  }),
   distribution: AppDistribution.AppStore,
   future: {
     expiringOfflineAccessTokens: true,

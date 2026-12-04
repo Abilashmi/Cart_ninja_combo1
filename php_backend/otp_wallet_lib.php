@@ -20,6 +20,7 @@ const OTPW_PRICE_PAISE = 50;
 const OTPW_MIN_RECHARGE_PAISE = 100;       // Rs 1
 // No upper limit on a recharge (Razorpay's own limits apply).
 const OTPW_MAX_GRANT_PAISE = 100000;      // Rs 1,000 of free credit per grant
+const OTPW_MAX_PURCHASE_PAISE = 1000000;  // Rs 10,000 (20,000 codes) per Shopify purchase; the biggest pack is Rs 5,000
 
 class OtpWalletError extends Exception {
     public $httpStatus;

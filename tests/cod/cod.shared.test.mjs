@@ -222,9 +222,9 @@ test('popup coupon options: valid unique codes, short text, at most 5', () => {
 });
 
 test('tracking IDs: only real GA4 / Meta Pixel IDs, merged on later saves', () => {
-  assert.deepEqual(sanitizeCodSettings({}).tracking, { ga4Id: '', metaPixelId: '', metaContentId: 'shopify', dataLayer: true });
+  assert.deepEqual(sanitizeCodSettings({}).tracking, { ga4Id: '', metaPixelId: '', metaContentId: 'shopify', dataLayer: true, partialCodPurchase: false });
   const s = sanitizeCodSettings({ tracking: { ga4Id: ' g-abc123xyz ', metaPixelId: '123456789012345', metaContentId: 'sku', dataLayer: false, apiSecret: 'leak' } });
-  assert.deepEqual(s.tracking, { ga4Id: 'G-ABC123XYZ', metaPixelId: '123456789012345', metaContentId: 'sku', dataLayer: false }, 'unknown keys dropped');
+  assert.deepEqual(s.tracking, { ga4Id: 'G-ABC123XYZ', metaPixelId: '123456789012345', metaContentId: 'sku', dataLayer: false, partialCodPurchase: false }, 'unknown keys dropped');
   const bad = sanitizeCodSettings({ tracking: { ga4Id: 'UA-1234-1', metaPixelId: '12ab', metaContentId: 'title' } });
   assert.equal(bad.tracking.ga4Id, '');
   assert.equal(bad.tracking.metaPixelId, '');

@@ -18,6 +18,10 @@
  *    with other product or order discounts (it already carries them, being
  *    worth everything but the advance).
  *
+ *    What the popup knows for Meta (its click cookies, the shopper's consent,
+ *    IP and browser) is kept on the row as track_json until the order comes
+ *    in (cleared then, or after a day if the shopper never pays).
+ *
  * 2. completePartialCodOrder (orders/create webhook): for an order that used
  *    one of these codes, adds the rest back as a "Balance payable on delivery"
  *    line (order edit: untaxed, not shipped), so the order total is the full
@@ -29,7 +33,9 @@
 import crypto from 'node:crypto';
 import { getDb } from './db.server';
 import { newBoxCode, cleanupExpiredCodes } from './combo-box-code.server';
-import { CodError, quoteCod } from './cod.server';
+import { CodError, assertNotOnlineOnly, quoteCod, getCodSettings, getCodSecrets } from './cod.server';
+import { sendPartialCodMetaEvent } from './cod-tracking.server';
+import { sanitizeCodTrack } from '../utils/cod.shared.js';
 import {
   PARTIAL_COD_BALANCE_TITLE, PARTIAL_COD_CODE_PREFIX, PARTIAL_COD_TAGS, partialCodSplit,
 } from '../utils/partial-cod.shared.js';
@@ -88,6 +94,9 @@ function ensurePartialCodColumns(db) {
         'ADD COLUMN customer_name VARCHAR(120) NULL',
         'ADD COLUMN pincode VARCHAR(10) NULL',
         'ADD COLUMN surface VARCHAR(16) NULL',
+        // Meta: the popup's track context until the order comes in, then what was sent.
+        'ADD COLUMN track_json TEXT NULL',
+        'ADD COLUMN meta_status VARCHAR(16) NULL',
       ]) {
         try { await db.execute(`ALTER TABLE partial_cod_orders ${ddl}`); } catch (error) {
           if (!/duplicate column/i.test(String(error?.message || ''))) throw error;
@@ -105,12 +114,14 @@ function ensurePartialCodColumns(db) {
 export async function createPartialCod(admin, {
   shop, settings, lines, coupon, address, surface, currencyCode = 'INR', comboWeightLive = false,
   cartCodes = [], cartAttributes = {}, shipping = null, delivery = null,
+  track = null, clientIp = null, userAgent = null,
   db = getDb(), now = Date.now(), random = crypto.randomBytes, priceOrder = quoteCod,
 }) {
   const { quote } = await priceOrder(admin, {
     settings, lines, coupon, pincode: address.pincode, surface, currencyCode, comboWeightLive, cartCodes, cartAttributes,
     shipping, destination: { pincode: address.pincode, city: address.city, state: address.state }, delivery, strictDelivery: true,
   });
+  assertNotOnlineOnly(quote);
   const split = partialCodSplit(settings.partialCod, quote.total, quoteCharges(quote));
   if (!split) throw new CodError('partial_unavailable', 'Part payment is not available for this order. Please choose Cash on Delivery or pay online.', { status: 422 });
 
@@ -168,10 +179,20 @@ export async function createPartialCod(admin, {
     throw new Error(`discountCodeBasicCreate failed: ${JSON.stringify(errors).slice(0, 300)}`);
   }
   await ensurePartialCodColumns(db);
+  // For Meta once the order comes in: only what the shopper allowed.
+  const tracked = track ? sanitizeCodTrack(track) : null;
+  const trackJson = tracked && settings?.tracking?.metaPixelId && tracked.consent.marketing
+    ? JSON.stringify({ track: tracked, clientIp: clientIp && clientIp !== 'unknown' ? String(clientIp).slice(0, 64) : null, userAgent: userAgent ? String(userAgent).slice(0, 400) : null })
+    : null;
   await db.execute(
-    'INSERT INTO partial_cod_orders (code, shop, expected_total, advance, currency, customer_name, pincode, surface) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    [code, shop, quote.total, split.advance, quote.currency || currencyCode, String(address?.name || '').trim().slice(0, 120) || null, String(address?.pincode || '').slice(0, 10) || null, ['drawer', 'product', 'combo'].includes(surface) ? surface : null],
+    'INSERT INTO partial_cod_orders (code, shop, expected_total, advance, currency, customer_name, pincode, surface, track_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    [code, shop, quote.total, split.advance, quote.currency || currencyCode, String(address?.name || '').trim().slice(0, 120) || null, String(address?.pincode || '').slice(0, 10) || null, ['drawer', 'product', 'combo'].includes(surface) ? surface : null, trackJson],
   );
+  // Shoppers who never paid the advance: their track context isn't kept.
+  db.execute(
+    "UPDATE partial_cod_orders SET track_json = NULL WHERE shop = ? AND status = 'created' AND track_json IS NOT NULL AND created_at < NOW() - INTERVAL 1 DAY",
+    [shop],
+  ).catch(() => {});
   cleanupExpiredCodes(admin, shop, PARTIAL_COD_CODE_PREFIX).catch(() => {});
   return { code, advance: split.advance, balance: split.balance, total: quote.total, currency: quote.currency || currencyCode, endsAt };
 }
@@ -221,13 +242,13 @@ const money = (n) => `₹${Number(n).toLocaleString('en-IN', { minimumFractionDi
  * ({ handled: false } for any other order).
  */
 export async function completePartialCodOrder(shop, payload, {
-  getAdmin, db = getDb(), retries = [3000, 15000], wait = sleep,
+  getAdmin, db = getDb(), retries = [3000, 15000], wait = sleep, trackOrder = trackPartialCodOrder,
 } = {}) {
   const codes = (payload?.discount_codes || []).map((d) => String(d?.code || '').toUpperCase()).filter((c) => CODE_RE.test(c));
   if (!codes.length || !payload?.id) return { handled: false };
   await ensurePartialCodTable(db);
   const [rows] = await db.execute(
-    `SELECT code, expected_total, advance, currency, status FROM partial_cod_orders WHERE shop = ? AND code IN (${codes.map(() => '?').join(',')}) LIMIT 1`,
+    `SELECT code, expected_total, advance, currency, status, track_json FROM partial_cod_orders WHERE shop = ? AND code IN (${codes.map(() => '?').join(',')}) LIMIT 1`,
     [shop, ...codes],
   );
   const row = rows?.[0];
@@ -255,7 +276,9 @@ export async function completePartialCodOrder(shop, payload, {
         "UPDATE partial_cod_orders SET status = 'done', paid = ?, balance_added = ?, error = NULL WHERE code = ? AND shop = ?",
         [paid, Math.max(0, balance), row.code, shop],
       );
-      return { handled: true, balance: Math.max(0, balance), paid };
+      // The order is now worth its full amount: tell Meta (never throws).
+      const meta = row.track_json ? await trackOrder({ shop, payload, row, value: Math.round((paid + Math.max(0, balance)) * 100) / 100, advance: paid, currency, db }) : null;
+      return { handled: true, balance: Math.max(0, balance), paid, ...(meta ? { meta } : {}) };
     } catch (error) {
       lastError = error;
       if (attempt < retries.length) await wait(retries[attempt]);
@@ -263,8 +286,9 @@ export async function completePartialCodOrder(shop, payload, {
   }
   const message = String(lastError?.message || lastError).slice(0, 480);
   console.error(`[partial-cod] ${shop} ${payload.name || orderGid}: balance not added: ${message}`);
+  // No full value to report: Meta gets nothing from BRIX, and the context goes.
   await db.execute(
-    "UPDATE partial_cod_orders SET status = 'failed', paid = ?, error = ? WHERE code = ? AND shop = ?",
+    "UPDATE partial_cod_orders SET status = 'failed', paid = ?, error = ?, track_json = NULL WHERE code = ? AND shop = ?",
     [paid, message, row.code, shop],
   ).catch(() => {});
   try {
@@ -272,6 +296,28 @@ export async function completePartialCodOrder(shop, payload, {
     await addTags(admin, orderGid, [...PARTIAL_COD_TAGS, 'partial-cod-check']);
   } catch { /* the failed row is the record */ }
   return { handled: true, failed: true, error: message };
+}
+
+/**
+ * Meta for a finished Partial COD order (cod-tracking.server.js
+ * sendPartialCodMetaEvent), then the result on the row and the saved context
+ * cleared. Never throws: tracking can't fail the webhook.
+ */
+async function trackPartialCodOrder({ shop, payload, row, value, advance, currency, db }) {
+  let status = 'failed';
+  try {
+    const saved = JSON.parse(row.track_json);
+    const settings = await getCodSettings(shop);
+    const secrets = settings?.tracking?.metaPixelId ? await getCodSecrets(shop) : {};
+    status = await sendPartialCodMetaEvent({ settings, secrets, order: payload, value, advance, currency, saved });
+  } catch (error) {
+    console.warn(`[partial-cod] ${shop} ${payload?.name || ''}: Meta event failed:`, String(error?.message || error).slice(0, 200));
+  }
+  await db.execute(
+    'UPDATE partial_cod_orders SET meta_status = ?, track_json = NULL WHERE code = ? AND shop = ?',
+    [status, row.code, shop],
+  ).catch(() => {});
+  return status;
 }
 
 /* ───────────── the payment rule (extensions/brix-partial-cod-payment) ───────────── */
@@ -289,7 +335,7 @@ export async function loadPartialCodOrders(admin, shop, { startMs = null, endMs 
   await ensurePartialCodColumns(db);
   const windowed = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs;
   const [rows] = await db.execute(
-    `SELECT code, expected_total, advance, currency, status, order_id, order_name, paid, balance_added, customer_name, pincode, surface,
+    `SELECT code, expected_total, advance, currency, status, order_id, order_name, paid, balance_added, customer_name, pincode, surface, meta_status,
             UNIX_TIMESTAMP(created_at) AS created_ts
        FROM partial_cod_orders
       WHERE shop = ? AND order_id IS NOT NULL AND status IN ('processing', 'done', 'failed')
@@ -338,7 +384,7 @@ export async function loadPartialCodOrders(admin, shop, { startMs = null, endMs 
       currency: r.currency,
       createdAt: Number(r.created_ts) ? new Date(Number(r.created_ts) * 1000).toISOString() : null,
       lifecycle: 'placed',
-      tracking: { ga4: null, meta: null },
+      tracking: { ga4: null, meta: r.meta_status || null },
       status,
       fulfillment: node?.displayFulfillmentStatus || null,
       partial: { advance, balance, needsCheck: r.status === 'failed' },

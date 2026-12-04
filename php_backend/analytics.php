@@ -31,12 +31,26 @@ $dateColumn = "created_at";
 // =======================
 // CHECK REVENUE COLUMN
 // =======================
-function tableHasColumn(mysqli $conn, string $table, string $column): bool {
-    $result = $conn->query("SHOW COLUMNS FROM `$table` LIKE '$column'");
-    return $result && $result->num_rows > 0;
+// config.php only opens $pdo (the old mysqli $conn was removed in May 2026,
+// which made this file fail on every request and Home show 0% conversion).
+function tableHasColumn(PDO $pdo, string $table, string $column): bool {
+    // information_schema, not SHOW COLUMNS: native prepares (config.php sets
+    // EMULATE_PREPARES false) reject a placeholder in SHOW statements.
+    $stmt = $pdo->prepare(
+        "SELECT 1 FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ? LIMIT 1"
+    );
+    $stmt->execute([$table, $column]);
+    return (bool)$stmt->fetchColumn();
 }
 
-$hasRevenueColumn = tableHasColumn($conn, $table, "revenue");
+try {
+    $hasRevenueColumn = tableHasColumn($pdo, $table, "revenue");
+} catch (PDOException $e) {
+    http_response_code(500);
+    echo json_encode(["success" => false, "error" => "Click table unavailable"]);
+    exit;
+}
 
 $revenueSelect = $hasRevenueColumn
     ? "COALESCE(SUM(`revenue`), 0) as revenue"
@@ -55,19 +69,16 @@ $query = "
 ";
 
 $params = [$shop];
-$types = "s";
 
-// ✅ FIXED DATE FILTER (no DATE())
+// Date filter on the raw column (no DATE()), so the created_at index is used.
 if (!empty($startDate)) {
     $query .= " AND `$dateColumn` >= ?";
     $params[] = $startDate . " 00:00:00";
-    $types .= "s";
 }
 
 if (!empty($endDate)) {
     $query .= " AND `$dateColumn` <= ?";
     $params[] = $endDate . " 23:59:59";
-    $types .= "s";
 }
 
 $query .= " GROUP BY `$eventColumn`";
@@ -75,25 +86,15 @@ $query .= " GROUP BY `$eventColumn`";
 // =======================
 // PREPARE + EXECUTE
 // =======================
-$stmt = $conn->prepare($query);
-
-if (!$stmt) {
+try {
+    $stmt = $pdo->prepare($query);
+    $stmt->execute($params);
+    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+} catch (PDOException $e) {
     http_response_code(500);
-    echo json_encode([
-        "success" => false,
-        "error" => $conn->error
-    ]);
+    echo json_encode(["success" => false, "error" => "Query failed"]);
     exit;
 }
-
-error_log("[DEBUG] Query: " . $query);
-error_log("[DEBUG] Params: " . json_encode($params));
-error_log("[DEBUG] Shop: $shop | StartDate: $startDate | EndDate: $endDate");
-
-$stmt->bind_param($types, ...$params);
-$stmt->execute();
-
-$result = $stmt->get_result();
 
 // =======================
 // DEFAULT RESPONSE
@@ -110,7 +111,7 @@ $analyticsData = [
 // =======================
 // MAP DATA
 // =======================
-while ($row = $result->fetch_assoc()) {
+foreach ($rows as $row) {
 
     $type = strtolower(trim($row['event_type']));
     $total = (int)$row['total'];

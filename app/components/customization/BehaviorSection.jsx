@@ -89,7 +89,7 @@ function BehaviorSectionComponent({
               </div>
               {layout === 'layout4' && (
                 <>
-                  <TextField label="Checkout Button Text" value={config.preview_checkout_btn_text || 'Proceed to Checkout'} onChange={(v) => updateConfig('preview_checkout_btn_text', v)} autoComplete="off" />
+                  <TextField label="Checkout Button Text" value={config.preview_checkout_btn_text || 'Proceed to Checkout'} onChange={(v) => updateConfig('preview_checkout_btn_text', v)} autoComplete="off" helpText={'Prices: {price} = the combo total, {prepaid_price} = after the prepaid discount (COD → Customize → Prepaid discount), {saving} = what it saves. E.g. "Pay {prepaid_price} online". A combo with its own discount shows no prepaid saving.'} />
                   <div className="cst-grid-2">
                     {ColorPickerField && <ColorPickerField label="Button BG" value={config.preview_checkout_btn_bg || '#000'} onChange={(v) => updateConfig('preview_checkout_btn_bg', v)} />}
                     {ColorPickerField && <ColorPickerField label="Button Text" value={config.preview_checkout_btn_text_color || '#fff'} onChange={(v) => updateConfig('preview_checkout_btn_text_color', v)} />}

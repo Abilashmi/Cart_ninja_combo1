@@ -312,3 +312,75 @@ test('Recharge when the payment server is not set up: the real reason, never a s
   await assert.rejects(cod.startOtpRecharge(SHOP, 50), (e) => e.code === 'invalid_amount' && /Rs 1/.test(e.message));
   assert.equal(await balance(), 0, 'nothing credited');
 });
+
+// ── Prepaid OTP credits bought on Shopify (one-time purchase) ──────────────────
+const purchases = await import('../../app/services/otp-purchase.server.js');
+purchases.setOtpPurchaseDbForTests(harness.db);
+
+// A fake Admin API: appPurchaseOneTimeCreate + the purchase's status.
+function fakeShopify({ dev = false } = {}) {
+  const state = { created: [], status: 'PENDING', next: 9001 };
+  const reply = (data) => ({ json: async () => ({ data }) });
+  const admin = {
+    graphql: async (query, opts) => {
+      const v = opts?.variables || {};
+      if (/partnerDevelopment/.test(query)) return reply({ shop: { plan: { partnerDevelopment: dev } } });
+      if (/appPurchaseOneTimeCreate/.test(query)) {
+        const id = `gid://shopify/AppPurchaseOneTime/${state.next++}`;
+        state.created.push({ id, ...v });
+        return reply({ appPurchaseOneTimeCreate: { userErrors: [], confirmationUrl: `https://admin.shopify.com/charges/${id.split('/').pop()}`, appPurchaseOneTime: { id, status: 'PENDING' } } });
+      }
+      if (/node\(id/.test(query)) return reply({ node: { id: v.id, status: state.status } });
+      throw new Error('unexpected query');
+    },
+  };
+  return { admin, state };
+}
+
+test('buy credits on Shopify: a listed pack only, credited once when paid, never before', async () => {
+  await sql('DELETE FROM otp_shopify_purchases').catch(() => {});
+  await cod.saveCodSettings(SHOP, { requireOtp: true });
+  const shopify = fakeShopify({ dev: true });
+  assert.deepEqual(await purchases.startOtpPurchase(shopify.admin, SHOP, 777, { returnUrl: 'https://admin.shopify.com/x' }), { error: 'Pick one of the credit packs.' });
+  const start = await purchases.startOtpPurchase(shopify.admin, SHOP, 1000, { returnUrl: 'https://admin.shopify.com/x' });
+  assert.match(start.confirmationUrl, /charges\/9001/);
+  const [made] = shopify.state.created;
+  assert.deepEqual([made.name, made.price, made.test], ['BRIX OTP SMS credits: 1,000 codes', { amount: '6.00', currencyCode: 'USD' }, true]);
+
+  // Not approved yet: nothing added.
+  assert.deepEqual(await purchases.confirmOtpPurchase(shopify.admin, SHOP, '9001'), { status: 'PENDING' });
+  assert.equal(await balance(), 0);
+  // Another store's purchase id, or one BRIX never made: nothing.
+  assert.deepEqual(await purchases.confirmOtpPurchase(shopify.admin, 'other-store.myshopify.com', '9001'), { unknown: true });
+  assert.deepEqual(await purchases.confirmOtpPurchase(shopify.admin, SHOP, '12345'), { unknown: true });
+
+  shopify.state.status = 'ACTIVE';
+  assert.deepEqual(await purchases.confirmOtpPurchase(shopify.admin, SHOP, '9001'), { credited: 1000 });
+  assert.equal(await balance(), 1000 * 50, '1,000 codes = Rs 500 in the wallet');
+  assert.equal(await runtimeFlag(), true, 'the OTP step is on with the credit');
+  // The return, the webhook and a page load all arriving: credited once.
+  assert.deepEqual(await purchases.confirmOtpPurchase(shopify.admin, SHOP, 'gid://shopify/AppPurchaseOneTime/9001'), { already: true });
+  assert.equal(await purchases.reconcileOtpPurchases(shopify.admin, SHOP), 0);
+  assert.equal(await balance(), 50000);
+  const [entry] = (await cod.getOtpWalletLedger(SHOP, { type: 'credit' })).entries;
+  assert.equal(entry.note, '1,000 OTP codes bought on Shopify');
+});
+
+test('buy credits: a purchase still waiting is credited on the next page load (missed webhook / closed tab)', async () => {
+  await sql('DELETE FROM otp_shopify_purchases').catch(() => {});
+  const shopify = fakeShopify();
+  await purchases.startOtpPurchase(shopify.admin, SHOP, 2500, { returnUrl: 'https://admin.shopify.com/x' });
+  assert.equal(shopify.state.created[0].test, false, 'a real store gets a real charge');
+  assert.equal(await purchases.reconcileOtpPurchases(shopify.admin, SHOP), 0, 'not paid yet');
+  shopify.state.status = 'ACTIVE';
+  assert.equal(await purchases.reconcileOtpPurchases(shopify.admin, SHOP), 2500);
+  assert.equal(await balance(), 2500 * 50);
+});
+
+test('purchase_credit (PHP): refs are shopify:<id>, once only, capped', async () => {
+  const ok = await wallet('otp_wallet.php', { action: 'purchase_credit', shop: SHOP, amount_paise: 50000, ref: 'shopify:1' });
+  const again = await wallet('otp_wallet.php', { action: 'purchase_credit', shop: SHOP, amount_paise: 50000, ref: 'shopify:1' });
+  assert.deepEqual([ok.json.balance_paise, again.json.duplicate, again.json.balance_paise], [50000, true, 50000]);
+  assert.equal((await wallet('otp_wallet.php', { action: 'purchase_credit', shop: SHOP, amount_paise: 100, ref: 'grant:1' })).status, 400);
+  assert.equal((await wallet('otp_wallet.php', { action: 'purchase_credit', shop: SHOP, amount_paise: 1000001, ref: 'shopify:2' })).status, 400);
+});

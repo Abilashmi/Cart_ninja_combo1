@@ -324,6 +324,21 @@ export function createQuickShopKit(core) {
     return (roundUp ? Math.ceil(Number(amount) / unit - 1e-9) : Math.round(Number(amount) / unit)) * unit;
   }
 
+  // Price tags in the Go to Cart text ({{tag}} too). Nothing in the box yet
+  // = the tags drop out. saving = what the prepaid discount takes off.
+  var CHECKOUT_TAG = /\{\{?\s*(price|prepaid_price|saving)\s*\}?\}/g;
+  function checkoutTags(text, finalPrice, saving, symbol) {
+    var t = String(text == null ? '' : text);
+    if (!new RegExp(CHECKOUT_TAG.source).test(t)) return t;
+    var price = Number(finalPrice) || 0;
+    var off = Number(saving) > 0 ? Math.min(Number(saving), price) : 0;
+    var values = price > 0 ? { price: price, prepaid_price: Math.round((price - off) * 100) / 100, saving: off > 0 ? off : null } : {};
+    return t.replace(CHECKOUT_TAG, function (all, key) {
+      var n = values[key];
+      return n == null ? '' : money(n, symbol);
+    }).replace(/\s+/g, ' ').trim();
+  }
+
   function list(text) {
     var out = [];
     var parts = String(text || '').split(',');
@@ -1228,6 +1243,10 @@ export function createQuickShopKit(core) {
         message: bar,
         saved: saved > 0.004 ? core.fillMessage(savedTemplate, { saved: money(saved, symbol) }) : '',
         total: money(finalPrice, symbol),
+        // Go to Cart with {price} / {prepaid_price} / {saving} filled in
+        // (input.prepaidSaving from the storefront; the builder has none, so
+        // {prepaid_price} = {price} there).
+        checkoutText: checkoutTags(opt(config, 'qs_btn_label'), finalPrice, input.prepaidSaving, symbol),
         canCheckout: canCheckout(config, box, items, tiers) && !ui.checkingOut,
         // Why checkout is locked (first offer required, or over the max), shown
         // when the shopper taps the dimmed button instead of nothing happening.
@@ -1866,7 +1885,7 @@ export function createQuickShopKit(core) {
     var cod = model.cod || {};
     var codPlacement = cod.placement === 'replace' || cod.placement === 'above' ? cod.placement : 'below';
     var disabled = !bar.canCheckout;
-    var label = bar.checkingOut ? 'Adding…' : opt(config, 'qs_btn_label');
+    var label = bar.checkingOut ? 'Adding…' : (bar.checkoutText || opt(config, 'qs_btn_label'));
     // Locked (not busy): looks dimmed but still answers a tap with the reason.
     var lockAttrs = bar.lockedWhy
       ? ' aria-disabled="true" data-value="' + esc(bar.lockedWhy) + '"'
@@ -2267,13 +2286,16 @@ export const QUICK_SHOP_CSS = `
 .bxq-opt:hover{background:#f3f4f6;}
 .bxq-opt.is-on{color:var(--bxq-accent) !important;font-weight:700;}
 .bxq-scrim{position:fixed;inset:0;z-index:1000;}
-.bxq-grid{display:grid;grid-template-columns:repeat(var(--bxq-cols),minmax(0,1fr));gap:18px;}
+/* Never more than the chosen columns, and never cards under 200px: a narrow page drops a column instead of squeezing every card. */
+.bxq-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(max(200px,calc((100% - (var(--bxq-cols) - 1) * 18px) / var(--bxq-cols))),1fr));gap:18px;}
 .bxq--m .bxq-grid{grid-template-columns:repeat(var(--bxq-cols-m),minmax(0,1fr));gap:10px;}
 .bxq-card{background:var(--bxq-card);border-radius:var(--bxq-radius);padding:12px;display:flex;flex-direction:column;min-width:0;}
 .bxq--m .bxq-card{padding:8px;}
 .bxq-card.is-out .bxq-media img{opacity:.5;}
 .bxq-media{position:relative;aspect-ratio:var(--bxq-ratio);border-radius:calc(var(--bxq-radius) - 2px);overflow:hidden;background:#fff;}
 .bxq-media img{width:100%;height:100%;object-fit:var(--bxq-fit,contain);display:block;}
+/* Other apps put their own badge on product pictures (TryFit "Try On" at top 8px right 8px, right over our +): anything in the picture that isn't ours goes to the left corner. */
+.bxq-media>:not(img):not(picture):not(.bxq-add):not(.bxq-stepper):not(.bxq-soldout):not(.bxq-badge):not(.bxq-noimg){left:8px!important;right:auto!important;}
 .bxq-noimg{display:block;width:100%;height:100%;background:#eef0f3;}
 .bxq-badge{position:absolute;left:0;right:0;bottom:0;padding:16px 10px 6px;font-size:13px;font-weight:800;color:#fff;background:linear-gradient(180deg,transparent,var(--bxq-badge) 70%);}
 .bxq-add{position:absolute;top:8px;right:8px;width:44px;height:44px;border-radius:12px;border:2px solid var(--bxq-accent);background:#fff;color:var(--bxq-accent) !important;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.08);}

@@ -2940,13 +2940,15 @@
       };
 
 
+      // Checkout clicks are sent right before the page leaves for checkout:
+      // text/plain keeps it a simple request (no CORS preflight to wait for;
+      // click.php reads the raw body as JSON either way) and keepalive lets
+      // it finish after the page is gone. Most checkout clicks used to be lost.
       await originalFetch(CLICK_API, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
+        headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
         body: JSON.stringify(payload),
+        keepalive: true,
       });
     } catch (e) {
     }

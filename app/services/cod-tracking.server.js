@@ -19,7 +19,7 @@
  * throws, so a tracking problem can never fail an order or a webhook.
  */
 import crypto from 'node:crypto';
-import { splitName, provinceCodeFor } from '../utils/cod.shared.js';
+import { splitName, provinceCodeFor, normalizeIndianPhone } from '../utils/cod.shared.js';
 
 const SEND_TIMEOUT_MS = 8000;
 const META_GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v23.0';
@@ -175,6 +175,80 @@ export async function sendCodPurchaseEvents({ settings, secrets = {}, order, quo
 
   const [g, m] = await Promise.all([ga4, meta]);
   return { ga4: typeof g === 'string' ? g : g.status, meta: typeof m === 'string' ? m : m.status };
+}
+
+/* ───────────── Partial COD: the order's full value to Meta ───────────── */
+
+// Partial COD orders go through Shopify checkout for the advance only, so the
+// store's Facebook & Instagram app tells Meta about the advance (₹99), never
+// the order (₹1,299): the balance is added after checkout. Once BRIX has added
+// it (partial-cod.server.js completePartialCodOrder), this sends Meta the full
+// value: as the custom event PartialCodOrder (default; never counted as a
+// second Purchase next to Shopify's), or as Purchase when the merchant says
+// their store has no other app sending purchases (tracking.partialCodPurchase).
+export const PARTIAL_COD_META_EVENT = 'PartialCodOrder';
+
+export function metaPartialCodEventId(orderId) {
+  return `brixpcod_${numericId(orderId)}`;
+}
+
+/**
+ * The Conversions API body for a finished Partial COD order. `order` is the
+ * orders/create payload (Shopify's REST shape), `value` the order's full total
+ * after the balance went on, `advance` what was paid online, `saved` what the
+ * popup sent when the shopper tapped Pay advance: { track, clientIp, userAgent }.
+ */
+export function metaPartialCodPayload({ settings, secrets = {}, order, value, advance, currency, saved, now = Date.now() }) {
+  const t = settings?.tracking || {};
+  const format = t.metaContentId;
+  const lines = (order?.line_items || []).filter((l) => l && l.variant_id);
+  const ship = order?.shipping_address || order?.billing_address || {};
+  const phone = normalizeIndianPhone(ship.phone || order?.phone || order?.customer?.phone || '');
+  const name = String(ship.name || [ship.first_name, ship.last_name].filter(Boolean).join(' ') || '').trim();
+  const track = saved?.track || {};
+  const ids = lines.map((l) => catalogItemId({ productId: String(l.product_id || ''), variantId: String(l.variant_id), sku: l.sku || '' }, format));
+  return {
+    data: [{
+      event_name: t.partialCodPurchase ? 'Purchase' : PARTIAL_COD_META_EVENT,
+      event_time: Math.floor(now / 1000),
+      event_id: metaPartialCodEventId(order?.admin_graphql_api_id || order?.id),
+      action_source: 'website',
+      ...(track.pageUrl ? { event_source_url: track.pageUrl } : {}),
+      user_data: metaUserData({
+        phone,
+        address: { name, email: order?.email || order?.contact_email || '', city: ship.city, state: ship.province || ship.province_code, pincode: ship.zip },
+        track,
+        clientIp: saved?.clientIp,
+        userAgent: saved?.userAgent,
+      }),
+      custom_data: {
+        value: round2(value),
+        currency,
+        content_type: 'product',
+        content_ids: ids,
+        contents: lines.map((l, i) => ({ id: ids[i], quantity: Number(l.quantity) || 1, item_price: round2(l.price) })),
+        num_items: lines.reduce((n, l) => n + (Number(l.quantity) || 0), 0),
+        order_id: String(order?.name || ''),
+        payment_type: 'Partial COD',
+        advance_paid: round2(advance),
+      },
+    }],
+    ...(secrets.metaTestCode ? { test_event_code: secrets.metaTestCode } : {}),
+  };
+}
+
+/**
+ * Send it. Resolves to sent | rejected | failed | off (no pixel or token) |
+ * no_consent (the shopper didn't allow marketing, or nothing was saved from
+ * the popup, so consent isn't known). Never throws.
+ */
+export async function sendPartialCodMetaEvent({ settings, secrets = {}, order, value, advance, currency, saved, now }) {
+  const t = settings?.tracking || {};
+  if (!t.metaPixelId || !secrets.metaCapiToken) return 'off';
+  if (saved?.track?.consent?.marketing !== true) return 'no_consent';
+  const label = t.partialCodPurchase ? 'Meta CAPI Partial COD Purchase' : 'Meta CAPI PartialCodOrder';
+  const res = await post(metaUrl(settings, secrets), metaPartialCodPayload({ settings, secrets, order, value, advance, currency, saved, now }), label);
+  return res.status;
 }
 
 /**

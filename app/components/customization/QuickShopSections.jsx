@@ -820,7 +820,7 @@ function BarSectionComponent({ config, updateConfig, expanded, onToggle, ColorPi
         )}
         <Checkbox label="Celebrate when a tier unlocks" checked={isOn(config, 'qs_bar_celebrate')} onChange={(v) => updateConfig('qs_bar_celebrate', v)} />
         <div className="cst-section-divider"><Text variant="headingSm" as="h6">Button</Text></div>
-        <TextField label="Button text" value={val(config, 'qs_btn_label')} onChange={(v) => updateConfig('qs_btn_label', v)} autoComplete="off" maxLength={30} />
+        <TextField label="Button text" value={val(config, 'qs_btn_label')} onChange={(v) => updateConfig('qs_btn_label', v)} autoComplete="off" maxLength={30} helpText={'Prices: {price} = the box total, {prepaid_price} = after the prepaid discount, {saving} = what it saves. A box with an offer gets no prepaid discount at checkout, so there {prepaid_price} = {price}.'} />
         <div className="cst-grid-2">
           {PxField && <PxField label="Text size" value={Number(config.qs_btn_font_size) || 16} min={12} max={24} onChange={(v) => updateConfig('qs_btn_font_size', v)} />}
           <Px PxField={PxField} config={config} updateConfig={updateConfig} keyName="qs_btn_font_size_m" label="Text size on phones" min={11} max={22} />

@@ -225,6 +225,31 @@ const SCRIPT_BODY = String.raw`
       hidden[i].removeAttribute('data-brix-combo-hidden');
       hidden[i].style.display = '';
     }
+    var unstyled = document.querySelectorAll('[data-brix-combo-class]');
+    for (var j = 0; j < unstyled.length; j++) {
+      unstyled[j].className = unstyled[j].getAttribute('data-brix-combo-class');
+      unstyled[j].removeAttribute('data-brix-combo-class');
+    }
+  }
+
+  // The page's rich-text box ('rte' on Dawn and most themes, 'prose' on
+  // Maestrooo's Prestige / Impact / Focal) styles everything inside it:
+  // Prestige's '.prose :where(:not(meta, span) + *) { margin-block-start:
+  // 1.25rem }' put 20px above every card after the first and between every
+  // line inside a card, and '.prose h3' / '.rte img' restyled names and
+  // pictures (Brix X Sevendc). Everything else in that box is hidden already,
+  // so the box only hosts our page: its rich-text class comes off (put back
+  // by restorePageChrome).
+  var RICH_TEXT_CLASS = /^(rte|prose)$/;
+  function dropRichTextClasses(root) {
+    for (var el = root.parentElement, guard = 0; el && el !== document.body && guard < 20; el = el.parentElement, guard++) {
+      if (!el.classList || el.hasAttribute('data-brix-combo-class')) continue;
+      var drop = [];
+      for (var i = 0; i < el.classList.length; i++) if (RICH_TEXT_CLASS.test(el.classList[i])) drop.push(el.classList[i]);
+      if (!drop.length) continue;
+      el.setAttribute('data-brix-combo-class', el.className);
+      for (var d = 0; d < drop.length; d++) el.classList.remove(drop[d]);
+    }
   }
 
   function fetchComboDataByHandle(shop, handle) {
@@ -295,6 +320,11 @@ const SCRIPT_BODY = String.raw`
       // Internal per-shop switch (php_backend/integrations_admin.php) — see onCheckout.
       shiprocketEnabled: data.shiprocketEnabled === true,
       codAvailable: false, // set once brix_cod.js confirms COD is on (see whenCodAvailable)
+      // The prepaid offer (BrixCod.comboPrepaid, null = none / not loaded) and
+      // the page products in collections left out of it (combo-page.server.js
+      // prepaidLeftOut, null = unknown): {prepaid_price} / {saving}.
+      prepaid: null,
+      prepaidLeftOut: data.prepaidLeftOut || null,
       aiPairs: null, // set by loadAiSuggestions when config.ai_mode is on
       productMap: productMap,
       variantPriceMap: variantPriceMap,
@@ -490,7 +520,8 @@ const SCRIPT_BODY = String.raw`
     try {
       fetch(API_ORIGIN + '/api/bundle-analytics', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        // text/plain = a simple request, no CORS preflight (the route reads JSON anyway)
+        headers: { 'Content-Type': 'text/plain' },
         keepalive: true,
         body: JSON.stringify({
           shop_domain: state.shop,
@@ -748,7 +779,75 @@ const SCRIPT_BODY = String.raw`
   function codText(state) {
     var cb = state.codButton;
     if (!cb) return state.config.cod_btn_text || 'Cash on Delivery';
-    return typeof cb.label === 'function' ? cb.label(state.finalPrice) : cb.text;
+    return typeof cb.label === 'function' ? cb.label(state.finalPrice, prepaidTagValues(state)) : cb.text;
+  }
+
+  var numericId = function (id) { return String(id == null ? '' : id).split('/').pop(); };
+
+  // Does Checkout hand this combo to Shiprocket? (It can't run BRIX's prepaid
+  // discount; a show-only offer is the store's own and still counts.)
+  function checkoutViaShiprocket(state) {
+    if (!state.shiprocketEnabled) return false;
+    if (!state.weightMode) return true;
+    if (!WeightCore.usesQuickShop(state.config.layout)) return false;
+    return QuickShop.opt(state.config, 'qs_btn_action') === 'checkout' && QuickShop.opt(state.config, 'qs_checkout_with') !== 'shopify';
+  }
+
+  // What the prepaid discount takes off this selection at checkout, worked
+  // out like the Function, or 0 whenever that isn't sure, so the page never
+  // shows a saving checkout won't give:
+  //  - box combos with a live offer: their lines carry _brix_combo_id and get
+  //    the box price only (the prepaid discount leaves them out on purpose);
+  //  - classic combos with their own discount: whether Shopify stacks it with
+  //    the prepaid discount depends on that code;
+  //  - Shiprocket checkout (unless the offer is show only);
+  //  - left-out collections we couldn't match to the page's products.
+  // Products / collections left out of the prepaid discount don't count
+  // toward it (nor its minimum), as at checkout.
+  function prepaidSaving(state) {
+    var pre = state.prepaid;
+    if (!pre || !(state.finalPrice > 0)) return 0;
+    if (state.weightMode && state.weight && state.weight.enabled) return 0;
+    if (!state.weightMode && state.discountApplicable) return 0;
+    if (checkoutViaShiprocket(state) && !pre.showOnly) return 0;
+    var lo = state.prepaidLeftOut;
+    var cols = pre.excludedCollections || [];
+    if (cols.length) {
+      var known = lo && Array.isArray(lo.collections) ? lo.collections.map(String) : null;
+      if (!known) return 0;
+      for (var c = 0; c < cols.length; c++) if (known.indexOf(String(cols[c])) === -1) return 0;
+    }
+    var leftOut = cols.length && lo && Array.isArray(lo.productIds) ? lo.productIds.map(numericId) : [];
+    var products = (pre.excludedProducts || []).map(String);
+    var base = 0;
+    for (var vid in state.selectedMap) {
+      var sel = state.selectedMap[vid];
+      var pid = numericId(sel.productId);
+      if (products.indexOf(pid) !== -1 || leftOut.indexOf(pid) !== -1) continue;
+      base += (state.variantPriceMap[vid] || 0) * (sel.qty || 0);
+    }
+    if (!(base > 0)) return 0;
+    var saving = Math.round(Number(pre.saving(Math.round(base * 100) / 100)) * 100) / 100;
+    return saving > 0 ? Math.min(saving, state.finalPrice) : 0;
+  }
+
+  // {prepaid_price} / {saving} for the COD and Checkout texts.
+  function prepaidTagValues(state) {
+    var saving = prepaidSaving(state);
+    return { prepaid_price: Math.round((state.finalPrice - saving) * 100) / 100, saving: saving > 0 ? saving : null };
+  }
+
+  // The classic designs' Checkout text with {price} / {prepaid_price} /
+  // {saving} ({{tag}} too) filled in; nothing picked yet = the tags drop out.
+  var CHECKOUT_TAG = /\{\{?\s*(price|prepaid_price|saving)\s*\}?\}/g;
+  function checkoutText(state, text, symbol) {
+    if (!new RegExp(CHECKOUT_TAG.source).test(String(text || ''))) return text;
+    var tags = prepaidTagValues(state);
+    var values = state.finalPrice > 0 ? { price: state.finalPrice, prepaid_price: tags.prepaid_price, saving: tags.saving } : {};
+    return String(text).replace(CHECKOUT_TAG, function (all, key) {
+      var n = values[key];
+      return n == null || !isFinite(Number(n)) ? '' : symbol + priceText(n);
+    }).replace(/\s+/g, ' ').trim();
   }
 
   // Where the COD button goes next to Checkout: replace | above | below.
@@ -777,6 +876,15 @@ const SCRIPT_BODY = String.raw`
 
   // Waits briefly for brix_cod.js (same app embed, may run a moment later)
   // and calls cb() only when the merchant has COD on for combo pages.
+  // window.BrixCod (brix_cod.js, loaded by the app embed), once it's there.
+  function whenBrixCod(cb) {
+    var tries = 0;
+    (function check() {
+      if (window.BrixCod) { cb(window.BrixCod); return; }
+      if (++tries < 40) setTimeout(check, 100);
+    })();
+  }
+
   function whenCodAvailable(cb) {
     var tries = 0;
     (function check() {
@@ -2235,7 +2343,7 @@ const SCRIPT_BODY = String.raw`
         border: 'none', padding: '10px 20px', borderRadius: (config.preview_border_radius || 6) + 'px', fontWeight: '700',
         cursor: canOpenDrawer ? 'pointer' : 'not-allowed', minHeight: isMobile ? '48px' : 'auto',
         fontSize: isMobile ? '13px' : 'inherit', opacity: canOpenDrawer ? '1' : '0.6',
-      }) + '">' + esc(config.preview_checkout_btn_text || 'Checkout') + '</button>';
+      }) + '">' + esc(checkoutText(state, config.preview_checkout_btn_text || 'Checkout', symbol)) + '</button>';
     }
     if (codShown) {
       // Look and text from COD → Customize → Combo page button (state.codButton,
@@ -2366,6 +2474,8 @@ const SCRIPT_BODY = String.raw`
       symbol: getCurrencySymbol(currency),
       decimals: WeightCore.decimalsFor(currency),
       isMobile: isMobile,
+      // {prepaid_price} / {saving} in the Go to Cart text.
+      prepaidSaving: prepaidSaving(state),
       cod: {
         shown: state.codAvailable && config.show_cod_button !== false,
         placement: codPlacement(state),
@@ -2979,9 +3089,15 @@ const SCRIPT_BODY = String.raw`
   // <body> and strips any max-width constraint found via computed style —
   // safe because every sibling in this chain was already hidden above, so
   // this ancestor chain exists purely to host our widget at this point.
+  // A narrow GRID column narrows it too, with no max-width anywhere: Horizon's
+  // page section ('.section.page-width-content') is a grid whose middle column
+  // is the narrow content width (672px on a 1366px screen, drynotch), so the
+  // widget's column is stretched over the whole grid instead.
   function widenAncestorContainers(root) {
+    dropRichTextClasses(root);
     var el = root.parentElement;
     var guard = 0;
+    var gridItems = [];
     while (el && el !== document.body && guard < 20) {
       guard++;
       try {
@@ -2989,8 +3105,81 @@ const SCRIPT_BODY = String.raw`
         if (cs.maxWidth && cs.maxWidth !== 'none') {
           el.style.setProperty('max-width', 'none', 'important');
         }
+        var parent = el.parentElement;
+        if (parent && parent !== document.body) {
+          var pcs = window.getComputedStyle(parent);
+          if (pcs.display === 'grid' || pcs.display === 'inline-grid') {
+            var inner = parent.clientWidth - (parseFloat(pcs.paddingLeft) || 0) - (parseFloat(pcs.paddingRight) || 0);
+            if (inner - el.getBoundingClientRect().width > 48) gridItems.push(el);
+          }
+        }
       } catch (e) { }
       el = el.parentElement;
+    }
+    // Measured first, changed after, so one change can't hide another column.
+    for (var i = 0; i < gridItems.length; i++) {
+      gridItems[i].style.setProperty('grid-column', '1 / -1', 'important');
+    }
+    fitRootToScreen(root);
+  }
+
+  // The catch-all after widenAncestorContainers: themes narrow the page in
+  // more ways than it knows (a fixed width, padding, flex-basis, container
+  // rules...), and every store needed its own fix (4 cards squeezed into a
+  // 680px column on a 1512px screen). So measure the result: still much
+  // narrower than the screen = the root itself gets the screen's width
+  // (a side gutter on desktop, edge to edge on phones, where our own pages
+  // have their own padding) and is shifted to the screen's centre, with
+  // ancestors narrower than that no longer clipping it. The page's own
+  // max-width (.bxq 1280px) still centres the content inside. Redone on
+  // resize; the second measure corrects centring contexts (flex centre etc.).
+  var FIT_MAX = 1600;
+  function fitRootToScreen(root) {
+    if (!root || !root.style) return;
+    var s = root.style;
+    s.removeProperty('width');
+    s.removeProperty('margin-left');
+    s.removeProperty('margin-right');
+    try {
+      var vw = document.documentElement.clientWidth || window.innerWidth || 0;
+      if (!vw) return;
+      var gutter = vw < 768 ? 0 : 24;
+      var target = Math.min(vw - gutter * 2, FIT_MAX);
+      var rect = root.getBoundingClientRect();
+      if (!rect.width || target - rect.width <= 24) return;
+      var desiredLeft = (vw - target) / 2;
+      for (var el = root.parentElement, guard = 0; el && el !== document.body && guard < 20; el = el.parentElement, guard++) {
+        var cs = window.getComputedStyle(el);
+        if (cs.overflowX !== 'visible' && el.getBoundingClientRect().width < target - 1) {
+          el.style.setProperty('overflow', 'visible', 'important');
+        }
+        // A flex / grid item would otherwise grow to our width (min-width:auto)
+        // and move us again.
+        var pd = el.parentElement ? window.getComputedStyle(el.parentElement).display : '';
+        if (/flex|grid/.test(pd)) el.style.setProperty('min-width', '0', 'important');
+      }
+      s.setProperty('box-sizing', 'border-box', 'important');
+      s.setProperty('max-width', 'none', 'important');
+      s.setProperty('width', target + 'px', 'important');
+      s.setProperty('margin-right', '0', 'important');
+      var margin = desiredLeft - rect.left;
+      s.setProperty('margin-left', margin + 'px', 'important');
+      // A flex column grows with our width (min-width:auto), which moves us
+      // again: correct until it settles.
+      for (var tries = 0; tries < 4; tries++) {
+        var off = root.getBoundingClientRect().left - desiredLeft;
+        if (Math.abs(off) <= 1) break;
+        margin -= off;
+        s.setProperty('margin-left', margin + 'px', 'important');
+      }
+    } catch (e) { }
+    if (!root.__brixFitWired) {
+      root.__brixFitWired = true;
+      var timer = null;
+      window.addEventListener('resize', function () {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(function () { fitRootToScreen(root); }, 120);
+      });
     }
   }
 
@@ -3028,9 +3217,16 @@ const SCRIPT_BODY = String.raw`
       wireEvents(root);
       loadGoogleFont(state.config.heading_font_family);
       render(root);
+      // Shrink-to-fit theme wrappers only get their width from our content.
+      if (window.requestAnimationFrame) requestAnimationFrame(function () { fitRootToScreen(root); });
       if (layout === 'layout3') startLayout3Timers(root, state);
       trackEvent(state, 'view');
       if (state.config.ai_mode) loadAiSuggestions(root, state);
+      // The prepaid offer for {prepaid_price} / {saving} (COD on or off).
+      whenBrixCod(function (cod) {
+        if (typeof cod.comboPrepaid !== 'function') return;
+        cod.comboPrepaid().then(function (p) { if (p) { state.prepaid = p; render(root); } }).catch(function () {});
+      });
       if (state.config.show_cod_button !== false) {
         whenCodAvailable(function () {
           state.codAvailable = true;

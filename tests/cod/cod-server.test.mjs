@@ -404,6 +404,26 @@ test('order: "only part payment" refuses a full COD order where Partial COD is o
   await place(admin, { settings: settingsOn({ partialCod: { enabled: true, amount: 50 } }), idemKey: 'idem-key-p003' });
 });
 
+test('full payment online: the quote says whether it is offered; "only" refuses a COD order', async () => {
+  const KIT = { 'gid://shopify/ProductVariant/11': { price: 899, title: 'Cold Brew Kit', tags: [], product: 'gid://shopify/Product/1', collections: ['gid://shopify/Collection/7'] } };
+  const one = [{ variantId: '11', quantity: 1, properties: {} }];
+  const full = (patch) => settingsOn({ fullPay: { enabled: true, ...patch } });
+  const offer = async (settings) => (await cod.quoteCod(fakeAdmin({ variants: KIT }), { settings, lines: one, surface: 'drawer' })).quote.fullPay;
+  assert.deepEqual(await offer(settingsOn()), { offered: false, only: false }, 'off by default');
+  assert.deepEqual(await offer(full({})), { offered: true, only: false });
+  assert.deepEqual(await offer(full({ minOrder: 5000, only: true })), { offered: false, only: false }, 'below the range');
+  assert.deepEqual(await offer(full({ mode: 'except', collections: [{ id: 'gid://shopify/Collection/7' }] })), { offered: false, only: false });
+  assert.deepEqual(await offer(full({ mode: 'only', collections: [{ id: 'gid://shopify/Collection/7' }] })), { offered: true, only: false });
+  assert.deepEqual(await offer(full({ mode: 'only', products: [{ id: 'gid://shopify/Product/9' }] })), { offered: false, only: false });
+
+  const admin = fakeAdmin();
+  await assert.rejects(place(admin, { settings: full({ only: true }), idemKey: 'idem-key-f001' }), (e) => e.code === 'full_required');
+  assert.equal(admin.calls.filter((c) => c.op === 'CodComplete').length, 0, 'no order made');
+  // Outside the rules, or offered next to COD: COD as usual.
+  await place(admin, { settings: full({ only: true, minOrder: 100000 }), idemKey: 'idem-key-f002' });
+  await place(admin, { settings: full({}), idemKey: 'idem-key-f003' });
+});
+
 test('order: daily per-phone limit', async () => {
   const admin = fakeAdmin();
   const settings = settingsOn({ dailyLimitPerPhone: 1 });

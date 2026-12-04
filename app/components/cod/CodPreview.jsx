@@ -1,7 +1,7 @@
 /* eslint-disable react/prop-types -- internal component props; JS codebase does not use PropTypes */
 import { useEffect, useState } from 'react';
 import { BlockStack, Box, ButtonGroup, Button, Card, Checkbox, InlineStack, RangeSlider, Text, TextField } from '@shopify/polaris';
-import { checkCodRules, codButtonLook, codCharges, codFeeOf, codPriceValues, DEFAULT_COD_SETTINGS, fillPriceTags } from '../../utils/cod.shared';
+import { checkCodRules, codButtonLook, codCharges, codFeeOf, codPriceValues, DEFAULT_COD_SETTINGS, fillPriceTags, fullPayFor } from '../../utils/cod.shared';
 import { tagMoney } from '../../utils/price-tags.shared.js';
 import { codButtonColors, codButtonType, codDrawerLayout, codDrawerSize, codFeeLabel } from './codButtonLook';
 import { PaymentOptionsScreen } from './PaymentOptionsPreview';
@@ -31,6 +31,20 @@ function checkoutText(settings, text, cart, money) {
   return fillPriceTags(text, {
     ...codPriceValues(cart, fee, settings),
     price: pr.online,
+    prepaid_price: pr.online,
+    saving: pr.savings > 0 ? pr.savings : null,
+  }, tagMoney(money));
+}
+
+// The combo page's COD text (brix_cod.js comboButton label): {prepaid_price}
+// / {saving} = the sample combo after the prepaid discount (a combo with no
+// offer or discount of its own, which is when the storefront shows them).
+function comboCodText(settings, text, price, money) {
+  const pp = settings.productPayment || {};
+  const prepaid = prepaidUsable(pp) && pp.prepaid?.enabled ? pp.prepaid : null;
+  const pr = productPaymentPricing({ unitPrice: price, prepaid });
+  return fillPriceTags(text, {
+    ...codPriceValues(price, codFeeOf(settings, price), settings),
     prepaid_price: pr.online,
     saving: pr.savings > 0 ? pr.savings : null,
   }, tagMoney(money));
@@ -326,7 +340,7 @@ export function buildCodScreen({ settings, money, surface, cart, excludedOn = fa
     const comboCheckout = codHidden || comboPlace !== 'replace' ? <div key="co" className="cod-scr-combo-co">Checkout</div> : null;
     const comboCod = codHidden
       ? <Hidden key="cod">COD button hidden: {settings.enabled ? 'combo pages are turned off' : 'COD is off'}</Hidden>
-      : <CodButton key="cod" settings={settings} look={comboLook} label={codText(settings, settings.buttons.comboText || 'Cash on Delivery', cart, money)} size={{ marginTop: 0, marginBottom: 0, paddingY: 12, paddingX: 18, radius: comboLook.radius }} />;
+      : <CodButton key="cod" settings={settings} look={comboLook} label={comboCodText(settings, settings.buttons.comboText || 'Cash on Delivery', cart, money)} size={{ marginTop: 0, marginBottom: 0, paddingY: 12, paddingX: 18, radius: comboLook.radius }} />;
     screen = (
       <div className="cod-scr cod-scr-combo">
         <div className="cod-scr-combo-h"><b>Build your combo</b><span>Pick 3 and save</span></div>
@@ -395,9 +409,27 @@ export function buildCodScreen({ settings, money, surface, cart, excludedOn = fa
                     <div className="cod-pv-tot"><span>Pay on delivery</span><span>{money(total)}</span></div>
                   </div>
                   {ship && ship.options.length > 0 && <DeliveryPicker ship={ship} money={money} onPick={onPickDelivery} />}
-                  {settings.prepaidNudgeText ? <div className="cod-pv-nudge">{settings.prepaidNudgeText} <u>Pay online</u></div> : null}
+                  {/* The popup drops the nudge when "Pay full amount online" is a choice. */}
+                  {settings.prepaidNudgeText && !fullPayFor({ fullPay: { ...settings.fullPay, mode: 'all' } }, { total }).offered ? <div className="cod-pv-nudge">{settings.prepaidNudgeText} <u>Pay online</u></div> : null}
                   <div className="cod-pv-agr"><span className="cod-pv-box" aria-hidden="true">✓</span>I agree to the {/^https:\/\//.test(look.termsUrl || '') ? <a href={look.termsUrl} target="_blank" rel="noopener noreferrer">Terms and conditions</a> : <u>Terms and conditions</u>}</div>
-                  <div className="cod-pv-place">Place COD order · {money(total)}</div>
+                  {(() => {
+                    // "Pay full amount online", for the sample total (product picks can't be sampled).
+                    const full = fullPayFor({ fullPay: { ...settings.fullPay, mode: 'all' } }, { total });
+                    if (!full.offered) return <div className="cod-pv-place">Place COD order · {money(total)}</div>;
+                    const card = (title, desc, on) => (
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', border: `1px solid ${on ? '#111827' : '#e4e7ec'}`, borderRadius: 10, padding: '8px 10px', marginTop: 6, fontSize: 11 }}>
+                        <span aria-hidden="true">{on ? '◉' : '○'}</span>
+                        <span><b style={{ display: 'block' }}>{title}</b>{desc}</span>
+                      </div>
+                    );
+                    return (
+                      <>
+                        {!full.only && card('Cash on Delivery', `Pay ${money(total)} when your order arrives`, true)}
+                        {card('Pay full amount online', 'No COD fee. Pay securely at checkout.', full.only)}
+                        <div className="cod-pv-place">{full.only ? 'Pay online' : `Place COD order · ${money(total)}`}</div>
+                      </>
+                    );
+                  })()}
                 </>
               )}
             </>
