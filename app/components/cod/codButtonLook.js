@@ -45,7 +45,8 @@ export function codFeeLabel(settings) {
  * state: null (no COD button) | { reason } (unavailable) | { sub } (usable).
  */
 export function codDrawerLayout(placement, state) {
-  const replace = placement === 'replace' && Boolean(state && !state.reason);
+  // hideCheckout: below the minimum with online payment off (brix_cod.js paintDrawerSlot).
+  const replace = Boolean(state?.hideCheckout) || (placement === 'replace' && Boolean(state && !state.reason));
   const where = replace ? 'replace' : placement === 'replace' ? 'above' : placement;
   return { where, showCheckout: !replace, codFirst: where !== 'below' };
 }

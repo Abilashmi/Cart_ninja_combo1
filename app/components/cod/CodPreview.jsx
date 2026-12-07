@@ -1,7 +1,7 @@
 /* eslint-disable react/prop-types -- internal component props; JS codebase does not use PropTypes */
 import { useEffect, useState } from 'react';
 import { BlockStack, Box, ButtonGroup, Button, Card, Checkbox, InlineStack, RangeSlider, Text, TextField } from '@shopify/polaris';
-import { checkCodRules, codButtonLook, codCharges, codFeeOf, codPriceValues, DEFAULT_COD_SETTINGS, fillPriceTags, fullPayFor } from '../../utils/cod.shared';
+import { belowMinMessage, checkCodRules, codButtonLook, codCharges, codFeeOf, codPriceValues, DEFAULT_COD_SETTINGS, fillPriceTags, fullPayFor } from '../../utils/cod.shared';
 import { tagMoney } from '../../utils/price-tags.shared.js';
 import { codButtonColors, codButtonType, codDrawerLayout, codDrawerSize, codFeeLabel } from './codButtonLook';
 import { PaymentOptionsScreen } from './PaymentOptionsPreview';
@@ -265,7 +265,7 @@ export function buildCodScreen({ settings, money, surface, cart, excludedOn = fa
   const total = cart + charges.total;
   const surfaceOff = settings.surfaces[ruleSurface] === false;
   const minMaxReason = rule && (rule.code === 'below_min' || rule.code === 'above_max')
-    ? (rule.code === 'below_min' ? `Available on orders from ${money(settings.minOrder)}` : `Available on orders up to ${money(settings.maxOrder)}`)
+    ? (rule.code === 'below_min' ? belowMinMessage(settings, cart, money) : `Available on orders up to ${money(settings.maxOrder)}`)
     : '';
   const feeShown = settings.showCodFee !== false;
   const toFreeShipping = settings.shippingFee > 0 && settings.freeShippingAbove > 0 && cart < settings.freeShippingAbove
@@ -284,11 +284,12 @@ export function buildCodScreen({ settings, money, surface, cart, excludedOn = fa
     else if (surfaceOff) hiddenWhy = 'cart drawer is turned off';
     else if (excluded && settings.excludedBehavior === 'hide') hiddenWhy = 'cart has an excluded product';
     else if (excluded) codState = { reason: 'Not available for some items in your cart' };
-    else if (minMaxReason) codState = { reason: minMaxReason };
+    else if (minMaxReason) codState = { reason: minMaxReason, hideCheckout: rule.code === 'below_min' && settings.rangePayOnline === false };
     else codState = { sub: '' }; // no fee line under the button: {cod_fee} / {cod_price} in its text show the fee
     screen = <DrawerScreen settings={settings} money={money} cart={cart} codState={codState} hiddenWhy={hiddenWhy} />;
     caption = codState ? PLACEMENT_NOTE[settings.drawerPlacement || 'above'] : null;
-    if (codState?.reason && settings.drawerPlacement === 'replace') caption = 'COD can\'t be used for this cart, so Checkout stays and COD shows as unavailable above it.';
+    if (codState?.hideCheckout) caption = 'Below the minimum: Checkout is hidden too, so shoppers add more to order.';
+    else if (codState?.reason && settings.drawerPlacement === 'replace') caption = 'COD can\'t be used for this cart, so Checkout stays and COD shows as unavailable above it.';
   } else if (surface === 'product' && settings.productPayment?.enabled) {
     // Payment options on: they replace the plain product page COD button.
     screen = <PaymentOptionsScreen settings={settings} money={money} phone={device === 'mobile'} codHere={!sampleLeftOut(settings, picked)} />;

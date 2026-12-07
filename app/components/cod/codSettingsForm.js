@@ -132,6 +132,8 @@ export function toForm(s) {
     shippingMode: ['advanced', 'shopify'].includes(s.shippingMode) ? s.shippingMode : 'simple',
     minOrder: numText(s.minOrder),
     maxOrder: numText(s.maxOrder),
+    rangePayOnline: s.rangePayOnline !== false,
+    belowMinText: s.belowMinText || '',
     // Partial COD (utils/partial-cod.shared.js).
     partialEnabled: Boolean(s.partialCod?.enabled),
     partialMode: ['percent', 'charges'].includes(s.partialCod?.mode) ? s.partialCod.mode : 'fixed',
@@ -224,6 +226,8 @@ export function toSettings(f) {
     shippingMode: f.shippingMode,
     minOrder: Number(f.minOrder) || 0,
     maxOrder: Number(f.maxOrder) || 0,
+    rangePayOnline: f.rangePayOnline,
+    belowMinText: f.belowMinText,
     requireOtp: f.requireOtp,
     dailyLimitPerPhone: Number(f.dailyLimitPerPhone) || 3,
     blockedPincodes: f.blockedPincodes,

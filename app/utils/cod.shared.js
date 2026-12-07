@@ -79,6 +79,10 @@ export const DEFAULT_COD_SETTINGS = Object.freeze({
   shippingMode: 'simple',
   minOrder: 0, // 0 = no minimum
   maxOrder: 0, // 0 = no maximum
+  // "Pay online" on the popup screen that refuses COD for the order value.
+  rangePayOnline: true,
+  // The merchant's words under the greyed COD button below the minimum ('' = the default).
+  belowMinText: '',
   requireOtp: true,
   dailyLimitPerPhone: 3,
   blockedPincodes: [],
@@ -589,6 +593,10 @@ export function sanitizeCodSettings(patch = {}, base = DEFAULT_COD_SETTINGS) {
     shippingMode: pick('shippingMode', COD_SHIPPING_MODES),
     minOrder: has('minOrder') ? money(p.minOrder, b.minOrder) : money(b.minOrder),
     maxOrder: has('maxOrder') ? money(p.maxOrder, b.maxOrder) : money(b.maxOrder),
+    rangePayOnline: has('rangePayOnline') ? Boolean(p.rangePayOnline) : b.rangePayOnline !== false,
+    belowMinText: has('belowMinText')
+      ? (typeof p.belowMinText === 'string' ? p.belowMinText.replace(/\s+/g, ' ').trim().slice(0, 80) : '')
+      : String(b.belowMinText || ''),
     requireOtp: has('requireOtp') ? Boolean(p.requireOtp) : Boolean(b.requireOtp),
     dailyLimitPerPhone: int(has('dailyLimitPerPhone') ? p.dailyLimitPerPhone : b.dailyLimitPerPhone, 3, 1, 50),
     blockedPincodes: parsePincodes(has('blockedPincodes') ? p.blockedPincodes : b.blockedPincodes),
@@ -722,6 +730,18 @@ export function codCharges(settings, subtotal, shipping = null, productIds = nul
   shipping = money(shipping);
   const codFee = codFeeOf(settings, subtotal, productIds);
   return { shipping, codFee, total: money(shipping + codFee) };
+}
+
+/**
+ * The line under the greyed COD button below the minimum: the merchant's words
+ * with {amount} (the minimum) and {remaining} (how much more to add), or the
+ * default. brix_cod.js belowMinReason does the same on the storefront.
+ */
+export function belowMinMessage(settings, subtotal, format = formatInr) {
+  const own = String(settings.belowMinText || '').trim();
+  if (!own) return `Available on orders from ${format(settings.minOrder)}`;
+  const values = { amount: format(settings.minOrder), remaining: format(Math.max(0, Math.round((settings.minOrder - subtotal) * 100) / 100)) };
+  return own.replace(/\{\{?\s*(amount|remaining)\s*\}?\}/g, (all, key) => values[key]);
 }
 
 /**

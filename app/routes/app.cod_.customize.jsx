@@ -1161,6 +1161,21 @@ export default function CodCustomizePage() {
                 <TextField label="Minimum order" type="number" min={0} value={form.minOrder} onChange={set('minOrder')} placeholder="No minimum" prefix={data.currencyCode} error={errors.minOrder} autoComplete="off" />
                 <TextField label="Maximum order" type="number" min={0} value={form.maxOrder} onChange={set('maxOrder')} placeholder="No maximum" prefix={data.currencyCode} error={errors.maxOrder} autoComplete="off" />
               </FormLayout.Group>
+              <TextField
+                label="Message below the minimum"
+                value={form.belowMinText}
+                onChange={set('belowMinText')}
+                placeholder="Available on orders from {amount}"
+                maxLength={80}
+                autoComplete="off"
+                helpText="Shown on the greyed COD button. {amount} = the minimum, {remaining} = how much more to add, e.g. “Add {remaining} more to order”. Empty = “Available on orders from …” in the shopper’s language; your own words show as written."
+              />
+              <Checkbox
+                label="Show “Pay online” when the order is outside these amounts"
+                checked={form.rangePayOnline}
+                onChange={set('rangePayOnline')}
+                helpText={form.rangePayOnline ? 'The COD popup says why COD isn’t available and offers “Pay online”.' : 'Off: the COD popup shows only the reason and Close. Below the minimum, the cart drawer also hides its Checkout button, so shoppers can’t check out from it until they add more.'}
+              />
             </FormLayout>
           </Card>
         </BlockStack>

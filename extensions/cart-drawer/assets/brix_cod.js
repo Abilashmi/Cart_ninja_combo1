@@ -1086,11 +1086,17 @@
       : '';
   };
 
-  Sheet.prototype.fail = function (message) {
+  // The server turns "Pay online" off for a refusal (details.payOnline false,
+  // COD -> Customize -> Eligibility).
+  Sheet.prototype.refusalPayButton = function (res) {
+    return res && res.details && res.details.payOnline === false ? '' : this.payOnlineButton(bxT('storefront.cod.pay_online', 'Pay online'));
+  };
+
+  Sheet.prototype.fail = function (message, res) {
     this.frame(bxT('storefront.cod.title', 'Cash on Delivery'), null, null,
       '<div class="fail"><div class="ic">' + icon('alert', 28) + '</div>' +
       '<div class="n er" role="alert">' + esc(message || bxT('error.generic', 'Something went wrong. Please try again.')) + '</div></div>',
-      this.payOnlineButton(bxT('storefront.cod.pay_online', 'Pay online')) + '<button type="button" class="b s" data-act="close">' + esc(bxT('storefront.common.close', 'Close')) + '</button>');
+      this.refusalPayButton(res) + '<button type="button" class="b s" data-act="close">' + esc(bxT('storefront.common.close', 'Close')) + '</button>');
   };
 
   Sheet.prototype.setError = function (message) {
@@ -1171,7 +1177,7 @@
     this.loading(bxT('storefront.cod.checking', 'Checking Cash on Delivery\u2026'));
     api('quote', this.quoteBody(this.coupon, false)).then(function (json) {
       self.afterLoader(function () {
-        if (!json.success) { self.fail(errorText(json)); return; }
+        if (!json.success) { self.fail(errorText(json), json); return; }
         self.quote = json.quote;
         self.track('begin_checkout');
         self.go(self.otpFlow() && !self.validToken() ? 'phone' : 'address');
@@ -1373,7 +1379,7 @@
     api('quote', this.quoteBody(this.coupon, true)).then(function (json) {
       if (self.view !== 'review') return;
       if (!json.success) {
-        self.frame(bxT('storefront.cod.review_title', 'Review your order'), 'address', 'review', '<div class="n er" role="alert">' + icon('alert', 16) + '<span>' + esc(errorText(json)) + '</span></div>', self.payOnlineButton(bxT('storefront.cod.pay_online', 'Pay online')) + '<button type="button" class="b s" data-go="address">' + esc(bxT('storefront.cod.change_address', 'Change address')) + '</button>');
+        self.frame(bxT('storefront.cod.review_title', 'Review your order'), 'address', 'review', '<div class="n er" role="alert">' + icon('alert', 16) + '<span>' + esc(errorText(json)) + '</span></div>', self.refusalPayButton(json) + '<button type="button" class="b s" data-go="address">' + esc(bxT('storefront.cod.change_address', 'Change address')) + '</button>');
         return;
       }
       self.quote = json.quote;
@@ -2440,6 +2446,15 @@
 
   /* --- one drawer button, shared by the BRIX drawer and theme drawers --- */
 
+  // Why COD is greyed out below the minimum: the merchant's words (COD ->
+  // Customize -> Eligibility) with {amount} / {remaining}, else the default.
+  function belowMinReason(cfg, subtotal, fmt) {
+    var own = String(cfg.belowMinText || '').trim();
+    if (!own) return bxT('storefront.cod.min_order', 'Available on orders from {amount}', { amount: fmt(cfg.minOrder) });
+    var values = { amount: fmt(cfg.minOrder), remaining: fmt(Math.max(0, Math.round((cfg.minOrder - subtotal) * 100) / 100)) };
+    return own.replace(/\{\{?\s*(amount|remaining)\s*\}?\}/g, function (all, key) { return values[key]; });
+  }
+
   // What the drawer's COD button shows for this cart: null = no button,
   // { reason } = shown but unavailable, else { sub } = usable.
   function drawerState(cfg, cart, excluded, fmt) {
@@ -2451,9 +2466,12 @@
       return p._brixReward === 'true' ? sum : sum + (Number(it.final_line_price) || 0);
     }, 0) / 100;
     var reason = '';
+    var belowMin = false;
     if (cartHasCheckoutOnlyLines(cart)) reason = bxT('storefront.cod.not_with_packs', 'Not available with free gifts');
-    else if (cfg.minOrder > 0 && subtotal < cfg.minOrder) reason = bxT('storefront.cod.min_order', 'Available on orders from {amount}', { amount: fmt(cfg.minOrder) });
-    else if (cfg.maxOrder > 0 && subtotal > cfg.maxOrder) reason = bxT('storefront.cod.max_order', 'Available on orders up to {amount}', { amount: fmt(cfg.maxOrder) });
+    else if (cfg.minOrder > 0 && subtotal < cfg.minOrder) {
+      belowMin = true;
+      reason = belowMinReason(cfg, subtotal, fmt);
+    } else if (cfg.maxOrder > 0 && subtotal > cfg.maxOrder) reason = bxT('storefront.cod.max_order', 'Available on orders up to {amount}', { amount: fmt(cfg.maxOrder) });
     // total: what the cart costs after its discounts (shown in price tags).
     // codTotal: the same without the prepaid discount, which COD never gets.
     var total = isFinite(Number(cart.total_price)) ? Number(cart.total_price) / 100 : subtotal;
@@ -2464,7 +2482,7 @@
     total = Math.round((total - shownSaving) * 100) / 100;
     var saving = Math.round((codTotal - total) * 100) / 100;
     var ids = cartProductIds(cart);
-    return reason ? { reason: reason, subtotal: subtotal, total: total, codTotal: codTotal, saving: saving, ids: ids } : { sub: '', subtotal: subtotal, total: total, codTotal: codTotal, saving: saving, ids: ids };
+    return reason ? { reason: reason, belowMin: belowMin, subtotal: subtotal, total: total, codTotal: codTotal, saving: saving, ids: ids } : { sub: '', subtotal: subtotal, total: total, codTotal: codTotal, saving: saving, ids: ids };
   }
 
   // Show-only prepaid (paymentValue.prepaid.showOnly): the saving the online
@@ -2548,11 +2566,15 @@
   // Draws the COD button into `slot` next to a drawer's Checkout, where the
   // merchant chose. `place` = { anchor, checkout }: the slot goes before or
   // after `anchor`; `checkout` is what "Replace Checkout" hides. Checkout is
-  // only hidden while a usable COD button shows: when COD can't be used for
-  // this cart, shoppers always keep their normal Checkout.
+  // hidden while a usable COD button shows: when COD can't be used for this
+  // cart, shoppers keep their normal Checkout. The one exception is the
+  // merchant's own: online payment off outside the order value (rangePayOnline
+  // false) also hides Checkout below the minimum, whatever the placement. Never
+  // above the maximum or for gift carts, which could then not be bought at all.
   function paintDrawerSlot(slot, cfg, state, place, onOpen, gap) {
     var where = placementOf(cfg);
-    var replace = where === 'replace' && Boolean(state && !state.reason && place);
+    var blocked = Boolean(state && state.belowMin && cfg.rangePayOnline === false && place);
+    var replace = blocked || (where === 'replace' && Boolean(state && !state.reason && place));
     if (place && place.anchor && place.anchor.parentNode) {
       var a = place.anchor;
       if (where === 'below') { if (a.nextSibling !== slot) a.parentNode.insertBefore(slot, a.nextSibling); }
@@ -3705,7 +3727,7 @@
       var cfg = st.cfg;
       if (!st.pp.cod.enabled || !cfg || st.codOff) return { shown: false };
       if (st.excluded) return cfg.excludedBehavior === 'hide' ? { shown: false } : { shown: true, reason: bxT('storefront.cod.not_for_product', 'Not available for this product') };
-      if (subtotal != null && cfg.minOrder > 0 && subtotal < cfg.minOrder) return { shown: true, reason: bxT('storefront.cod.min_order', 'Available on orders from {amount}', { amount: st.fmt(cfg.minOrder) }) };
+      if (subtotal != null && cfg.minOrder > 0 && subtotal < cfg.minOrder) return { shown: true, reason: belowMinReason(cfg, subtotal, st.fmt) };
       if (subtotal != null && cfg.maxOrder > 0 && subtotal > cfg.maxOrder) return { shown: true, reason: bxT('storefront.cod.max_order', 'Available on orders up to {amount}', { amount: st.fmt(cfg.maxOrder) }) };
       return { shown: true };
     }

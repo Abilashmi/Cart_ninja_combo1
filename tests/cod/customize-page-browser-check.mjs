@@ -523,6 +523,10 @@ if (scenario === 'live') {
 
   // Eligibility
   await openSec('Eligibility');
+  const rangePay = page.getByLabel('Show “Pay online” when the order is outside these amounts');
+  check('Order value: "Pay online" on the refusal screen is on by default', await rangePay.isChecked());
+  await rangePay.uncheck();
+  await page.getByLabel('Message below the minimum').fill('Add {remaining} more to order');
   const tagInput = page.getByLabel('Excluded product tags');
   await tagInput.fill('fragile');
   await page.locator('.bcod-tags').getByRole('button', { name: 'Add' }).click();
@@ -681,6 +685,8 @@ if (scenario === 'live') {
   check('Save: Partial COD settings are sent',
     saved.partialCod?.enabled === true && saved.partialCod?.mode === 'fixed' && saved.partialCod?.amount === 75 && saved.partialCod?.percent === 10 && saved.partialCod?.minOrder === 500 && saved.partialCod?.only === true,
     JSON.stringify(saved.partialCod));
+  check('Save: the below-minimum message is sent', saved.belowMinText === 'Add {remaining} more to order', String(saved.belowMinText));
+  check('Save: "Pay online" on the refusal screen is sent as off', saved.rangePayOnline === false, String(saved.rangePayOnline));
   check('Save: Full payment settings are sent',
     saved.fullPay?.enabled === true && saved.fullPay?.minOrder === 300 && saved.fullPay?.maxOrder === 9000 && saved.fullPay?.mode === 'all' && saved.fullPay?.only === false,
     JSON.stringify(saved.fullPay));

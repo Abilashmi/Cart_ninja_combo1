@@ -28,7 +28,7 @@ const check = (name, ok, detail = '') => { results.push({ name, ok }); console.l
 
 const browser = await chromium.launch();
 
-async function run({ partialCod, partialAnswer, quoteFor = quote, configExtra = {}, track = false }) {
+async function run({ partialCod, partialAnswer, quoteFor = quote, configExtra = {}, track = false, refuse = null }) {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
   const posted = [];
   // Tracking: the theme's own gtag / fbq, recorded in Node (the page leaves for checkout).
@@ -63,7 +63,7 @@ async function run({ partialCod, partialAnswer, quoteFor = quote, configExtra = 
     if (url.origin === PHP && url.pathname === '/cod_checkout.php') {
       if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Allow-Methods': 'POST' } });
       posted.push(body);
-      if (body.endpoint === 'quote') return json({ success: true, quote: quoteFor });
+      if (body.endpoint === 'quote') return refuse ? json({ success: false, ...refuse }, 422) : json({ success: true, quote: quoteFor });
       if (body.endpoint === 'partial-cod') return partialAnswer.ok ? json({ success: true, ...partialAnswer.body }) : json({ success: false, ...partialAnswer.body }, 422);
       if (body.endpoint === 'order') return json({ success: true, order: { orderName: '#1047', orderId: 'gid://shopify/Order/1047', total: 2698, currency: 'INR', statusPageUrl: null } });
     }
@@ -77,6 +77,10 @@ async function run({ partialCod, partialAnswer, quoteFor = quote, configExtra = 
   await productBtn.click();
   const sheet = page.locator('[data-brix-cod-sheet]');
   const inSheet = (sel) => sheet.locator(sel);
+  if (refuse) {
+    await inSheet('.fail').waitFor({ timeout: 8000 });
+    return { page, inSheet, posted, errors, tracked, getCheckout: () => checkoutUrl };
+  }
   await inSheet('#cod-name').waitFor();
   await inSheet('[name="phone"]').fill('98765 43210'); // no OTP: the phone is on the address step
   await inSheet('#cod-name').fill('Asha Kumar');
@@ -287,6 +291,19 @@ for (const [name, partialCod] of [['off', null], ['order above its maximum', { m
   await Promise.all([page.waitForURL(/\/cart\//), inSheet('button[type="submit"]').click()]);
   check('full only: goes to checkout', getCheckout()?.pathname === '/cart/11:2');
   check('full only: no page errors', errors.length === 0, errors.join('; '));
+  await page.close();
+}
+
+// COD refused for the order value: "Pay online" is there unless the server turns it off.
+for (const payOnline of [true, false]) {
+  const { page, inSheet, errors } = await run({
+    partialCod: null, partialAnswer: {},
+    refuse: { code: 'below_min', error: 'Cash on Delivery is available on orders from ₹199.00.', ...(payOnline ? {} : { details: { payOnline: false } }) },
+  });
+  const tag = payOnline ? 'refused' : 'refused, no Pay online';
+  check(`${tag}: the reason and Close`, (await inSheet('.fail').textContent()).includes('from ₹199.00') && (await inSheet('button[data-act="close"].b').count()) === 1);
+  check(`${tag}: "Pay online" ${payOnline ? 'offered' : 'left out'}`, (await inSheet('button[data-act="online"]').count()) === (payOnline ? 1 : 0));
+  check(`${tag}: no page errors`, errors.length === 0, errors.join('; '));
   await page.close();
 }
 

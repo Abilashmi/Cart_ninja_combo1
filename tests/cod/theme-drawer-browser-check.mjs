@@ -261,6 +261,30 @@ const done = async (page, name) => {
   await done(page, '4-dawn-replace-min');
 }
 
+/* 4b. Online payment off outside the order value: Checkout hidden below the minimum only */
+for (const [tag, cfg, shown] of [
+  ['below the minimum, above Checkout', { drawerPlacement: 'above', minOrder: 2000, rangePayOnline: false }, false],
+  ['below the minimum, Replace', { drawerPlacement: 'replace', minOrder: 2000, rangePayOnline: false }, false],
+  ['above the maximum', { drawerPlacement: 'replace', maxOrder: 100, rangePayOnline: false }, true],
+]) {
+  const page = await open('dawn', { cfg });
+  await waitButton(page);
+  const s = await look(page, DAWN_CO);
+  check(`online payment off, ${tag}: Checkout ${shown ? 'kept' : 'hidden'}, COD shown unavailable`, s.checkoutShown === shown && s.disabled[0] === true, JSON.stringify({ shown: s.checkoutShown, disabled: s.disabled }));
+  allErrors.push(...page.errors);
+  await page.context().close();
+}
+
+/* 4c. The merchant's own words below the minimum, with {amount} and {remaining} */
+{
+  const page = await open('dawn', { cfg: { drawerPlacement: 'replace', minOrder: 2000, belowMinText: 'Add {remaining} more <b>to</b> reach {{amount}}' } });
+  await waitButton(page);
+  const s = await look(page, DAWN_CO);
+  check('own message below the minimum: tags filled, shown as text', /Add ₹[\d,.]+ more <b>to<\/b> reach ₹2,000/.test(s.text) && !s.text.includes('Available on orders'), s.text);
+  allErrors.push(...page.errors);
+  await page.context().close();
+}
+
 /* 5. Excluded product tags: show as unavailable (default), multiple tags, case-insensitive */
 {
   const page = await open('dawn', { cfg: { drawerPlacement: 'replace' }, cart: [line('tee', 999), line('jacket', 1500)] });
@@ -401,6 +425,22 @@ const done = async (page, name) => {
     checkoutShown: getComputedStyle(document.getElementById('cc-checkout-wrap')).display !== 'none',
   }));
   check('BRIX drawer, Replace + excluded product: COD unavailable, Checkout kept', brix.disabled === true && brix.checkoutShown === true, JSON.stringify(brix));
+  allErrors.push(...page.errors);
+  await page.context().close();
+}
+{
+  // The BRIX drawer below the minimum with online payment off: only the greyed COD button.
+  const page = await open('dawn', { brixOn: true, cfg: { drawerPlacement: 'replace', minOrder: 20000, rangePayOnline: false } });
+  await page.waitForFunction(() => window.__brixCartDrawerActive === true, null, { timeout: 5000 }).catch(() => null);
+  await page.evaluate(() => window.testCart());
+  await page.waitForSelector('#cc-cod-slot [data-brix-cod-btn]', { timeout: 6000 }).catch(() => null);
+  await settle(page, 500);
+  const brix = await page.evaluate(() => ({
+    disabled: document.querySelector('#cc-cod-slot [data-brix-cod-btn]')?.disabled,
+    checkoutShown: getComputedStyle(document.getElementById('cc-checkout-wrap')).display !== 'none',
+  }));
+  check('BRIX drawer, online payment off below the minimum: only the greyed COD button', brix.disabled === true && brix.checkoutShown === false, JSON.stringify(brix));
+  await page.screenshot({ path: path.join(shotDir, '11-brix-below-min.png') });
   allErrors.push(...page.errors);
   await page.context().close();
 }

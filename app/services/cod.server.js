@@ -1287,7 +1287,11 @@ export async function quoteCod(admin, {
   if (capped) ({ base, calc } = capped);
   const subtotal = amountOf(calc.subtotalPriceSet);
   const ruleError = checkCodRules({ settings, subtotal, pincode: where?.pincode, productTags: tags, surface, format });
-  if (ruleError) throw new CodError(ruleError.code, ruleError.message, { status: 422 });
+  if (ruleError) {
+    // payOnline: false = the popup's refusal screen leaves out "Pay online".
+    const noPayOnline = !settings.rangePayOnline && (ruleError.code === 'below_min' || ruleError.code === 'above_max');
+    throw new CodError(ruleError.code, ruleError.message, { status: 422, ...(noPayOnline ? { details: { payOnline: false } } : {}) });
+  }
 
   // Advanced shipping: the delivery option's price for this address and cart.
   let ship = null;

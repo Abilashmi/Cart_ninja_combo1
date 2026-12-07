@@ -415,3 +415,13 @@ test('products with their own COD fee: only them = their fee, mixed = the higher
   assert.deepEqual(sanitizeCodSettings({}).codFeeProducts, { fee: 0, products: [] }, 'none by default');
   assert.deepEqual(sanitizeCodSettings({ codFee: 90 }, s).codFeeProducts, s.codFeeProducts, 'kept when not in the patch');
 });
+
+test('below the minimum: the merchant\'s words with {amount} and {remaining}, else the default', async () => {
+  const { belowMinMessage, sanitizeCodSettings } = await import('../../app/utils/cod.shared.js');
+  const f = (n) => `Rs ${n}`;
+  assert.equal(belowMinMessage(sanitizeCodSettings({ minOrder: 199 }), 32, f), 'Available on orders from Rs 199');
+  const own = sanitizeCodSettings({ minOrder: 199, belowMinText: '  Add {remaining} more   to reach {{amount}} ' });
+  assert.equal(belowMinMessage(own, 32, f), 'Add Rs 167 more to reach Rs 199');
+  assert.equal(sanitizeCodSettings({ belowMinText: 'x'.repeat(200) }).belowMinText.length, 80);
+  assert.equal(sanitizeCodSettings({ belowMinText: '' }, own).belowMinText, '', 'can be cleared');
+});
