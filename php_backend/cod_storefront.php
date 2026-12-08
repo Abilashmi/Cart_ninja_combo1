@@ -234,7 +234,54 @@ function cods_partial_cod($value) {
         'maxOrder' => cods_num($p['maxOrder'] ?? 0),
         // Only part payment: no full Cash on Delivery where Partial COD is offered.
         'only' => !empty($p['only']),
+        // Advance by order total and by product (partial-cod.shared.js partialCodSplit).
+        'ranges' => cods_partial_ranges($p['ranges'] ?? null),
+        'rules' => cods_partial_rules($p['rules'] ?? null),
     ];
+}
+
+// Advance rows (sanitizeRanges in partial-cod.shared.js): at most 10, sorted by `from`.
+function cods_partial_ranges($value) {
+    $out = [];
+    if (!is_array($value)) return $out;
+    foreach ($value as $r) {
+        if (!is_array($r)) continue;
+        $from = cods_num($r['from'] ?? 0);
+        $to = cods_num($r['to'] ?? 0);
+        if ($to > 0 && $to <= $from) continue;
+        $pct = ($r['type'] ?? '') === 'percent';
+        $v = cods_num($r['value'] ?? 0);
+        $out[] = ['from' => $from, 'to' => $to, 'type' => $pct ? 'percent' : 'fixed', 'value' => $pct ? min(90, $v) : min(100000, $v)];
+        if (count($out) >= 10) break;
+    }
+    usort($out, function ($a, $b) { return $a['from'] <=> $b['from']; });
+    return $out;
+}
+
+// Advance rules (sanitizeRules): at most 5, numeric product / collection ids (30 / 10), an advance above 0.
+function cods_partial_rules($value) {
+    $out = [];
+    if (!is_array($value)) return $out;
+    $ids = function ($list) {
+        $found = [];
+        foreach (is_array($list) ? $list : [] as $p) {
+            $raw = is_array($p) ? ($p['id'] ?? '') : $p;
+            if (preg_match('/(\d{1,20})$/', (string)$raw, $m)) $found[] = $m[1];
+        }
+        return $found;
+    };
+    foreach ($value as $r) {
+        if (!is_array($r)) continue;
+        $pct = ($r['type'] ?? '') === 'percent';
+        $v = cods_num($r['value'] ?? 0);
+        $v = $pct ? min(90, $v) : min(100000, $v);
+        $products = cods_id_list($ids($r['products'] ?? []), 30);
+        $collections = cods_id_list($ids($r['collections'] ?? []), 10);
+        if (!($v > 0) || (!$products && !$collections)) continue;
+        $out[] = ['type' => $pct ? 'percent' : 'fixed', 'value' => $v, 'products' => $products, 'collections' => $collections];
+        if (count($out) >= 5) break;
+    }
+    return $out;
 }
 
 function cods_collection_ids($list) {
@@ -251,6 +298,49 @@ function cods_fee_products($value) {
     }
     $ids = cods_id_list($ids, 50);
     return $ids ? ['fee' => cods_num($value['fee'] ?? 0), 'products' => $ids] : null;
+}
+
+// Fee by order value (cod.shared.js sanitizeCodFeeRanges): valid rows, at most
+// 10, sorted by `from`; a percent is capped at 50 like codFeePercent.
+function cods_fee_ranges($value) {
+    $out = [];
+    if (!is_array($value)) return $out;
+    foreach ($value as $r) {
+        if (!is_array($r)) continue;
+        $from = cods_num($r['from'] ?? 0);
+        $to = cods_num($r['to'] ?? 0);
+        if ($to > 0 && $to <= $from) continue;
+        $pct = ($r['type'] ?? '') === 'percent';
+        $v = cods_num($r['value'] ?? 0);
+        $out[] = ['from' => $from, 'to' => $to, 'type' => $pct ? 'percent' : 'flat', 'value' => $pct ? min(50, $v) : $v];
+        if (count($out) >= 10) break;
+    }
+    usort($out, function ($a, $b) { return $a['from'] <=> $b['from']; });
+    return $out;
+}
+
+// Fee by product (cod.shared.js sanitizeCodFeeRules): at most 5 rules, each
+// with numeric product / collection ids (30 / 10) and its fee.
+function cods_fee_rules($value) {
+    $out = [];
+    if (!is_array($value)) return $out;
+    $ids = function ($list) {
+        $found = [];
+        foreach (is_array($list) ? $list : [] as $p) {
+            $raw = is_array($p) ? ($p['id'] ?? '') : $p;
+            if (preg_match('/(\d{1,20})$/', (string)$raw, $m)) $found[] = $m[1];
+        }
+        return $found;
+    };
+    foreach ($value as $r) {
+        if (!is_array($r)) continue;
+        $products = cods_id_list($ids($r['products'] ?? []), 30);
+        $collections = cods_id_list($ids($r['collections'] ?? []), 10);
+        if (!$products && !$collections) continue;
+        $out[] = ['fee' => cods_num($r['fee'] ?? 0), 'products' => $products, 'collections' => $collections];
+        if (count($out) >= 5) break;
+    }
+    return $out;
 }
 
 // Numeric ids, unique, at most $max.
@@ -478,6 +568,9 @@ if ($action === 'config') {
         // Products with their own COD fee (cod.shared.js codProductFee): only
         // them = that fee; mixed with other products = the higher one.
         'codFeeProducts' => $feeOn ? cods_fee_products($s['codFeeProducts'] ?? null) : null,
+        // Fee by order value and by product (cod.shared.js codFeeOf / codProductFee).
+        'codFeeRanges' => $feeOn ? cods_fee_ranges($s['codFeeRanges'] ?? null) : [],
+        'codFeeRules' => $feeOn ? cods_fee_rules($s['codFeeRules'] ?? null) : [],
         'showCodFee' => ($s['showCodFee'] ?? true) !== false,
         'codFeeLabel' => $feeLabel !== '' ? $feeLabel : 'Cash on Delivery Fee',
         // Shipping from the store's Shopify rates: known only at review (the app server prices it).

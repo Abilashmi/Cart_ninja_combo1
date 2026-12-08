@@ -122,7 +122,7 @@ export async function createPartialCod(admin, {
     shipping, destination: { pincode: address.pincode, city: address.city, state: address.state }, delivery, strictDelivery: true,
   });
   assertNotOnlineOnly(quote);
-  const split = partialCodSplit(settings.partialCod, quote.total, quoteCharges(quote));
+  const split = partialCodSplit(settings.partialCod, quote.total, quoteCharges(quote), quote.partialProducts);
   if (!split) throw new CodError('partial_unavailable', 'Part payment is not available for this order. Please choose Cash on Delivery or pay online.', { status: 422 });
 
   // The items at their Shopify price: what the checkout starts from before the code.

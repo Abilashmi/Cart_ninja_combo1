@@ -388,3 +388,68 @@ test('settings: "Send Partial COD orders to Meta as Purchase" is off by default'
   assert.equal(sanitizeCodSettings({ tracking: { partialCodPurchase: true } }).tracking.partialCodPurchase, true);
   assert.equal(sanitizeCodSettings({ tracking: { partialCodPurchase: 'yes' } }).tracking.partialCodPurchase, false);
 });
+
+test('advance by order total: the row the total falls in replaces the mode, 0 = no part payment', async () => {
+  const { partialCodSplit, sanitizePartialCod, partialCodTagAmount } = await import('../../app/utils/partial-cod.shared.js');
+  const cfg = sanitizePartialCod({
+    enabled: true, mode: 'fixed', amount: 50,
+    ranges: [
+      { from: 2000, to: 0, type: 'percent', value: 10 },
+      { from: 0, to: 500, type: 'fixed', value: 0 },
+      { from: 500, to: 2000, type: 'fixed', value: 99 },
+      { from: 7, to: 7, type: 'fixed', value: 1 }, // empty, dropped
+    ],
+  });
+  assert.deepEqual(cfg.ranges.map((r) => [r.from, r.to, r.type, r.value]), [[0, 500, 'fixed', 0], [500, 2000, 'fixed', 99], [2000, 0, 'percent', 10]]);
+  assert.equal(partialCodSplit(cfg, 499.99), null, 'a ₹0 row: normal COD');
+  assert.deepEqual(partialCodSplit(cfg, 500), { advance: 99, balance: 401 }, 'from is included');
+  assert.deepEqual(partialCodSplit(cfg, 1999.99), { advance: 99, balance: 1900.99 });
+  assert.deepEqual(partialCodSplit(cfg, 2000), { advance: 200, balance: 1800 }, 'and above: 10% of 2000');
+  const gap = sanitizePartialCod({ enabled: true, mode: 'fixed', amount: 50, ranges: [{ from: 0, to: 500, type: 'fixed', value: 20 }, { from: 800, to: 0, type: 'fixed', value: 80 }] });
+  assert.deepEqual(partialCodSplit(gap, 600), { advance: 50, balance: 550 }, 'a gap uses the mode advance');
+  assert.equal(partialCodSplit(sanitizePartialCod({ ...cfg, minOrder: 1000 }), 800), null, 'the offered range still applies');
+  assert.equal(partialCodSplit({ ...cfg, ranges: [{ from: 0, to: 0, type: 'fixed', value: 5000 }] }, 1000), null, 'an advance that covers the order');
+  assert.deepEqual(partialCodSplit(sanitizePartialCod({ enabled: true, mode: 'fixed', amount: 50 }), 1599), { advance: 50, balance: 1549 }, 'no rows: as before');
+  assert.equal(partialCodTagAmount({ partialCod: cfg }, 1000, 0), 99, 'the button tag follows the rows');
+  assert.deepEqual(sanitizePartialCod({ amount: 60 }, cfg).ranges, cfg.ranges, 'kept when not in the patch');
+  assert.deepEqual(sanitizePartialCod({ ranges: [] }, cfg).ranges, [], 'cleared with an empty list');
+  assert.equal(sanitizePartialCod({ ranges: Array.from({ length: 20 }, (_, i) => ({ from: i, to: i + 1, type: 'fixed', value: 5 })) }).ranges.length, 10, 'at most 10');
+  assert.equal(sanitizePartialCod({ ranges: [{ from: 0, to: 0, type: 'percent', value: 95 }] }).ranges[0].value, 90, 'percent capped at 90');
+});
+
+test('advance by product or collection: the highest advance wins', async () => {
+  const { partialCodSplit, sanitizePartialCod, partialCodTagAmount } = await import('../../app/utils/partial-cod.shared.js');
+  const cfg = sanitizePartialCod({
+    enabled: true, mode: 'fixed', amount: 50,
+    rules: [
+      { type: 'fixed', value: 300, products: [{ id: 'gid://shopify/Product/7', title: 'Vase' }], collections: [{ id: 'gid://shopify/Collection/11', title: 'Fragile' }] },
+      { type: 'percent', value: 20, products: ['8'], collections: [] },
+      { type: 'fixed', value: 0, products: ['9'], collections: [] }, // no advance, dropped
+      { type: 'fixed', value: 40, products: [], collections: [] }, // no picks, dropped
+    ],
+  });
+  assert.equal(cfg.rules.length, 2);
+  assert.deepEqual(partialCodSplit(cfg, 1000, 0, ['5']), { advance: 50, balance: 950 }, 'no rule product: the normal advance');
+  assert.deepEqual(partialCodSplit(cfg, 1000, 0, ['gid://shopify/Product/7']), { advance: 300, balance: 700 });
+  assert.deepEqual(partialCodSplit(cfg, 1000, 0, [{ id: '5', collections: ['11'] }]), { advance: 300, balance: 700 }, 'by collection');
+  assert.deepEqual(partialCodSplit(cfg, 1000, 0, ['8']), { advance: 200, balance: 800 }, '20% of the order');
+  assert.deepEqual(partialCodSplit(cfg, 1000, 0, ['7', '8', '5']), { advance: 300, balance: 700 }, 'the highest of the rules');
+  assert.deepEqual(partialCodSplit({ ...cfg, amount: 500 }, 1000, 0, ['7']), { advance: 500, balance: 500 }, 'never below the normal advance');
+  assert.deepEqual(partialCodSplit(cfg, 1000), { advance: 50, balance: 950 }, 'products not known: the normal advance');
+  assert.deepEqual(partialCodSplit(cfg, 1000, 0, [{ id: '5' }]), { advance: 50, balance: 950 }, 'collections not known: not matched');
+  assert.equal(partialCodSplit(cfg, 250, 0, ['7']), null, 'an advance that covers the whole order: normal COD');
+  assert.equal(partialCodSplit({ ...cfg, enabled: false }, 1000, 0, ['7']), null);
+  assert.equal(partialCodTagAmount({ partialCod: cfg }, 1000, 0, ['7']), 300);
+  // with a range too: the highest of the row and the rule
+  const both = sanitizePartialCod({ ...cfg, ranges: [{ from: 0, to: 0, type: 'percent', value: 40 }] });
+  assert.deepEqual(partialCodSplit(both, 1000, 0, ['7']), { advance: 400, balance: 600 });
+  assert.deepEqual(partialCodSplit(both, 1000, 0, ['5']), { advance: 400, balance: 600 });
+  // a ₹0 row with a rule product: the rule still asks
+  const zero = sanitizePartialCod({ ...cfg, ranges: [{ from: 0, to: 0, type: 'fixed', value: 0 }] });
+  assert.equal(partialCodSplit(zero, 1000, 0, ['5']), null);
+  assert.deepEqual(partialCodSplit(zero, 1000, 0, ['7']), { advance: 300, balance: 700 });
+  const caps = sanitizePartialCod({ rules: Array.from({ length: 9 }, (_, i) => ({ type: 'fixed', value: 10 + i, products: Array.from({ length: 50 }, (_, k) => String(1000 * (i + 1) + k)), collections: Array.from({ length: 20 }, (_, k) => String(k + 1)) })) });
+  assert.equal(caps.rules.length, 5, 'at most 5 rules');
+  assert.equal(caps.rules[0].products.length, 30);
+  assert.equal(caps.rules[0].collections.length, 10);
+});

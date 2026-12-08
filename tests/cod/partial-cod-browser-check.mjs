@@ -128,6 +128,31 @@ async function run({ partialCod, partialAnswer, quoteFor = quote, configExtra = 
   await page.close();
 }
 
+// 1c) Advance by order total and by product: the popup shows the same advance the server works out.
+{
+  const ok = { ok: true, body: {} };
+  const rows = [{ from: 0, to: 2000, type: 'fixed', value: 99 }, { from: 2000, to: 0, type: 'percent', value: 10 }];
+  let r = await run({ partialCod: { mode: 'fixed', amount: 50, percent: 10, minOrder: 0, maxOrder: 0, ranges: rows, rules: [] }, partialAnswer: ok });
+  check('order-total rows: a ₹2,698 order is in "₹2,000 and above" → 10% = ₹270', (await r.inSheet('button.pay[data-mode="partial"]').textContent()).includes('₹270'));
+  await r.page.close();
+  r = await run({ partialCod: { mode: 'fixed', amount: 50, percent: 10, minOrder: 0, maxOrder: 0, ranges: [{ from: 0, to: 5000, type: 'fixed', value: 99 }], rules: [] }, partialAnswer: ok });
+  check('order-total rows: a flat ₹99 row', (await r.inSheet('button.pay[data-mode="partial"]').textContent()).includes('₹99'));
+  await r.page.close();
+  r = await run({ partialCod: { mode: 'fixed', amount: 50, percent: 10, minOrder: 0, maxOrder: 0, ranges: [{ from: 0, to: 5000, type: 'fixed', value: 0 }], rules: [] }, partialAnswer: ok });
+  check('order-total rows: a ₹0 row = no part payment, normal COD only', (await r.inSheet('button.pay[data-act="pay-mode"]').count()) === 0);
+  await r.page.close();
+  const withProducts = { ...quote, partialProducts: [{ id: '1', collections: ['31'] }] };
+  r = await run({ partialCod: { mode: 'fixed', amount: 50, percent: 10, minOrder: 0, maxOrder: 0, ranges: [], rules: [{ type: 'fixed', value: 400, products: ['1'], collections: [] }] }, partialAnswer: ok, quoteFor: withProducts });
+  check('product rule: this product asks for ₹400, not ₹50', (await r.inSheet('button.pay[data-mode="partial"]').textContent()).includes('₹400'));
+  await r.page.close();
+  r = await run({ partialCod: { mode: 'fixed', amount: 50, percent: 10, minOrder: 0, maxOrder: 0, ranges: [], rules: [{ type: 'percent', value: 20, products: [], collections: ['31'] }] }, partialAnswer: ok, quoteFor: withProducts });
+  check('collection rule: 20% of ₹2,698 = ₹540', (await r.inSheet('button.pay[data-mode="partial"]').textContent()).includes('₹540'));
+  await r.page.close();
+  r = await run({ partialCod: { mode: 'fixed', amount: 50, percent: 10, minOrder: 0, maxOrder: 0, ranges: [], rules: [{ type: 'fixed', value: 400, products: ['9'], collections: ['32'] }] }, partialAnswer: ok, quoteFor: withProducts });
+  check('a rule for other products: the normal ₹50', (await r.inSheet('button.pay[data-mode="partial"]').textContent()).includes('₹50'));
+  await r.page.close();
+}
+
 // 2) The server refuses (e.g. the order changed): the reason shows, the popup stays, COD still works.
 {
   const { page, inSheet, errors, getCheckout } = await run({

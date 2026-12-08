@@ -386,6 +386,28 @@ s = await state(page);
 check('own COD fee for another product: this one pays the normal ₹100', /Pay ₹1,100 \+ ₹100 Cash on Delivery Fee/.test(s.cod.text), s.cod.text);
 await page.close();
 
+/* ── 11b4. a fee by collection (the page's collections) and by order value ── */
+config = { ...COD, codFee: 100, codFeeRules: [{ fee: 30, products: [], collections: ['77'] }], productPayment: PAYMENT };
+page = await openPage('?collections=5,77');
+await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
+await settle(page);
+s = await state(page);
+check('fee by collection: a product in it → "+ ₹30", not ₹100', /Pay ₹1,100 \+ ₹30 Cash on Delivery Fee/.test(s.cod.text) || /\+ ₹30 Cash on Delivery Fee/.test(s.cod.text), s.cod.text);
+await page.close();
+page = await openPage('?collections=5');
+await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
+await settle(page);
+s = await state(page);
+check('fee by collection: a product in another collection pays the normal ₹100', /\+ ₹100 Cash on Delivery Fee/.test(s.cod.text), s.cod.text);
+await page.close();
+config = { ...COD, codFee: 100, codFeeRanges: [{ from: 0, to: 1000, type: 'flat', value: 60 }, { from: 1000, to: 0, type: 'percent', value: 2 }], productPayment: PAYMENT };
+page = await openPage();
+await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
+await settle(page);
+s = await state(page);
+check('fee by order value: a ₹1,100 product is in the "₹1,000 and above" row → 2% = ₹22', /\+ ₹22 Cash on Delivery Fee/.test(s.cod.text), s.cod.text);
+await page.close();
+
 /* ── 11c. a % COD fee from an order value (₹50 below ₹1,000, 10% from it) ── */
 config = { ...COD, codFee: 50, codFeePercent: 10, codFeePercentFrom: 1000, productPayment: PAYMENT };
 page = await openPage();

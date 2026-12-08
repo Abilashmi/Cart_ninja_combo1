@@ -1317,9 +1317,9 @@ export async function quoteCod(admin, {
         : 'That delivery day or time is no longer available. Please pick another.', { status: 409 });
     }
   }
-  // The order's products: some may have their own COD fee (codFeeProducts).
+  // The order's products (with their collections): some may have their own COD fee (codFeeRules).
   // Shopify rates before the address is known: no shipping yet (never the one-price setting).
-  const charges = codCharges(settings, subtotal, ship ? (ship.selected?.price ?? 0) : fromShopify ? 0 : null, [...info.values()].map((v) => v.productId));
+  const charges = codCharges(settings, subtotal, ship ? (ship.selected?.price ?? 0) : fromShopify ? 0 : null, [...info.values()].map((v) => ({ id: v.productId, collections: v.collections })));
   const input = { ...base };
   input.shippingLine = shippingLine(settings, charges, calc.currencyCode || currencyCode, ship?.selected?.name || null);
   if (charges.total > 0) calc = await calculate(admin, input);
@@ -1371,6 +1371,11 @@ export async function quoteCod(admin, {
     // which one is picked (null under simple shipping).
     delivery: ship ? deliveryForShopper(ship) : null,
     codFee: charges.codFee,
+    // Partial COD's advance by product (partialCodSplit): the order's products with their
+    // collections (numeric ids), only while a rule needs them.
+    ...(settings.partialCod?.enabled && settings.partialCod.rules?.length
+      ? { partialProducts: [...info.values()].filter((v) => v.productId).map((v) => ({ id: String(v.productId).split('/').pop(), collections: (v.collections || []).map((c) => String(c).split('/').pop()) })) }
+      : {}),
     tax: amountOf(calc.totalTaxSet),
     taxesIncluded: Boolean(calc.taxesIncluded),
     total: amountOf(calc.totalPriceSet),
@@ -1510,7 +1515,7 @@ export async function placeCodOrder(admin, {
   // Partial COD set to "only part payment": where it's offered, the whole amount
   // can't be paid on delivery (the popup shows only Part payment).
   const quoteCharges = (Number(quote.shipping) || 0) + (Number(quote.codFee) || 0);
-  if (settings.partialCod?.only && partialCodSplit(settings.partialCod, quote.total, quoteCharges)) {
+  if (settings.partialCod?.only && partialCodSplit(settings.partialCod, quote.total, quoteCharges, quote.partialProducts)) {
     throw new CodError('partial_required', 'This order needs a part payment online. Please choose Part payment.', { status: 422 });
   }
 
