@@ -12,7 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router';
 import { useT } from '../../i18n/admin';
 import { embedStatusFrom } from '../shared/useAppEmbedStatus';
-import { CHAT_MESSAGE_MAX } from '../../utils/support-chat.shared.js';
+import { CHAT_MESSAGE_MAX, cleanLinks } from '../../utils/support-chat.shared.js';
 
 const API = '/api/support-chat';
 const POLL_OPEN_MS = 4000;
@@ -21,7 +21,35 @@ const POLL_CLOSED_MS = 60000;
 const AI_WAIT_MS = 45000;
 const TEASER_CLOSED_KEY = 'brixChatTeaserClosed';
 
+// A team reply's link buttons (Partner Dashboard). Checked again here (http/https only);
+// the label is text, never HTML. Nothing at all when there are none.
+function TeamLinks({ links }) {
+  const list = cleanLinks(links);
+  if (!list.length) return null;
+  return (
+    <div className="bxsc-links">
+      {list.map((l, i) => (
+        <a key={`${i}-${l.url}`} className="bxsc-link" href={l.url} target="_blank" rel="noopener noreferrer">{l.label}</a>
+      ))}
+    </div>
+  );
+}
+
+// Book a demo with the BRIX team (Calendly), under the greeting in the bubble and in the chat.
+const DEMO_URL = 'https://calendly.com/d/d3rx-t58-th3/brix-product-demo';
+function DemoLink({ t }) {
+  return (
+    <div className="bxsc-demo">
+      <span>{t('admin.chat.demo_line')}</span>
+      <div className="bxsc-links">
+        <a className="bxsc-link" href={DEMO_URL} target="_blank" rel="noopener noreferrer">{t('admin.chat.demo')}</a>
+      </div>
+    </div>
+  );
+}
+
 const CSS = `
+.bxsc-demo{margin-top:8px;font-size:13px;color:#374151}
 .bxsc-launch{position:fixed;right:calc(20px + var(--brix-guide-space,0px));bottom:var(--brix-sidekick-space,80px);z-index:9990;display:flex;align-items:center;gap:8px;border:0;cursor:pointer;background:#111;color:#fff;font:600 14px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;border-radius:999px;padding:12px 18px 12px 14px;box-shadow:0 8px 24px rgba(15,23,42,.25);transition:transform .15s}
 .bxsc-launch:hover{transform:translateY(-2px)}
 .bxsc-launch.round{width:52px;height:52px;padding:0;justify-content:center}
@@ -58,6 +86,10 @@ const CSS = `
 .bxsc-note{align-self:center;max-width:92%;text-align:center;font-size:12.5px;color:#4b5563;background:#fff7ed;border:1px solid #fed7aa;border-radius:10px;padding:7px 10px;white-space:pre-wrap}
 .bxsc-typing{align-self:flex-start;color:#6b7280;font-size:12.5px;padding:4px}
 .bxsc-person{align-self:center;border:1px solid #d1d5db;background:#fff;border-radius:999px;padding:6px 12px;font:600 12.5px/1 inherit;cursor:pointer;color:#111}
+.bxsc-links{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+.bxsc-link{display:inline-block;border:1px solid #d1d5db;background:#fff;border-radius:999px;padding:6px 12px;font:600 12.5px/1.2 inherit;color:#111;text-decoration:none;word-break:break-word}
+.bxsc-link:hover{background:#f3f4f6}
+.bxsc-link:focus-visible{outline:2px solid #2c6ecb;outline-offset:2px}
 .bxsc-person:hover{background:#f3f4f6}
 .bxsc-foot{border-top:1px solid #e5e7eb;padding:10px;display:flex;gap:8px;align-items:flex-end;background:#fff}
 .bxsc-foot textarea{flex:1;resize:none;border:1px solid #d1d5db;border-radius:10px;padding:9px 10px;font:inherit;max-height:120px;min-height:40px}
@@ -219,7 +251,7 @@ export default function SupportChat() {
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
             </button>
           </div>
-          <div className="bxsc-bubble"><strong>{settings.launcherText}</strong>{settings.greeting}</div>
+          <div className="bxsc-bubble"><strong>{settings.launcherText}</strong>{settings.greeting}<DemoLink t={t} /></div>
           <button type="button" className="bxsc-teaser-go" onClick={() => setOpen(true)}>{t('admin.chat.start')}</button>
         </aside>
       )}
@@ -242,13 +274,14 @@ export default function SupportChat() {
             </button>
           </header>
           <div className="bxsc-body" ref={bodyRef} aria-live="polite">
-            <div className="bxsc-msg them"><span>{settings.aiEnabled ? t('admin.chat.ai_label') : settings.teamName}</span><p>{settings.greeting}</p></div>
+            <div className="bxsc-msg them"><span>{settings.aiEnabled ? t('admin.chat.ai_label') : settings.teamName}</span><p>{settings.greeting}</p><DemoLink t={t} /></div>
             {messages.map((m) => (m.sender === 'system'
               ? <div key={m.id} className="bxsc-note">{m.body}</div>
               : (
                 <div key={m.id} className={`bxsc-msg ${m.sender === 'merchant' ? 'me' : `them${m.sender === 'team' ? ' team' : ''}`}`}>
                   {m.sender !== 'merchant' && <span>{m.sender === 'ai' ? t('admin.chat.ai_label') : m.author || settings.teamName}</span>}
                   <p>{m.body}</p>
+                  {m.sender === 'team' && <TeamLinks links={m.links} />}
                 </div>
               )))}
             {waiting ? <div className="bxsc-typing">{t('admin.chat.typing')}</div> : null}

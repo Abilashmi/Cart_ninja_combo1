@@ -20,7 +20,7 @@ import { sendOtpSms, smsProviderStatus, otpWalletOn, OTP_PRICE_PAISE } from './c
 import { sendCodPurchaseEvents, sendCodRefundEvent } from './cod-tracking.server';
 import {
   DEFAULT_COD_SETTINGS, sanitizeCodSettings, checkCodRules, codCharges, isCheckoutOnlyLine,
-  maskPhone, splitName, provinceCodeFor, moneyFormatter, codRuleCollections, codShownOnProduct, unlistedCodAllowed,
+  maskPhone, splitName, provinceCodeFor, moneyFormatter, codRuleCollections, codShownOnProduct, unlistedCodAllowed, fullPayFor,
 } from '../utils/cod.shared.js';
 import { partialCodSplit } from '../utils/partial-cod.shared.js';
 import { computeBox, decimalsFor, formatWeight, tierLabel, toGrams, toMinor } from '../utils/combo-weight.shared.js';
@@ -1293,7 +1293,11 @@ export async function quoteCod(admin, {
   if (capped) ({ base, calc } = capped);
   const subtotal = amountOf(calc.subtotalPriceSet);
   const ruleError = checkCodRules({ settings, subtotal, pincode: where?.pincode, productTags: tags, surface, format });
-  if (ruleError) throw new CodError(ruleError.code, ruleError.message, { status: 422 });
+  if (ruleError) {
+    // payOnline: false = the popup's refusal screen leaves out "Pay online".
+    const noPayOnline = !settings.rangePayOnline && (ruleError.code === 'below_min' || ruleError.code === 'above_max');
+    throw new CodError(ruleError.code, ruleError.message, { status: 422, ...(noPayOnline ? { details: { payOnline: false } } : {}) });
+  }
 
   // Advanced shipping: the delivery option's price for this address and cart.
   let ship = null;
@@ -1390,12 +1394,22 @@ export async function quoteCod(admin, {
         .filter((d) => d.amount > 0)
       : null,
   };
+  // "Pay full amount online" for this order (the popup shows what this says).
+  quote.fullPay = fullPayFor(settings, {
+    total: quote.total,
+    products: [...info.values()].map((v) => ({ id: v.productId, collections: v.collections })),
+  });
   // Only codes Shopify used go on the order (a capped code is the order's
   // fixed discount instead, see capCoupon).
   const kept = [...(couponApplied && !capped?.applied ? [code] : []), ...cartCodesApplied.filter((c) => c.applied).map((c) => c.code)];
   if (kept.length) input.discountCodes = kept;
   else delete input.discountCodes;
   return { quote, input, shipping: ship };
+}
+
+// "Full payment only": neither Cash on Delivery nor Part payment for this order.
+export function assertNotOnlineOnly(quote) {
+  if (quote?.fullPay?.only) throw new CodError('full_required', 'This order must be paid in full online. Please choose Pay online.', { status: 422 });
 }
 
 const CREATE = `#graphql
@@ -1498,6 +1512,7 @@ export async function placeCodOrder(admin, {
     shipping, destination: { pincode: address.pincode, city: address.city, state: address.state }, delivery, strictDelivery: true,
   });
   const option = ship?.selected || null;
+  assertNotOnlineOnly(quote);
   // Partial COD set to "only part payment": where it's offered, the whole amount
   // can't be paid on delivery (the popup shows only Part payment).
   const quoteCharges = (Number(quote.shipping) || 0) + (Number(quote.codFee) || 0);

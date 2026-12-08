@@ -458,6 +458,10 @@ if ($action === 'config') {
         'otpRequired' => !empty($s['requireOtp']) && !empty($s['_runtime']['otpAvailable']),
         'minOrder' => cods_num($s['minOrder'] ?? 0),
         'maxOrder' => cods_num($s['maxOrder'] ?? 0),
+        // false = no online payment below the minimum: the drawer hides its Checkout.
+        'rangePayOnline' => ($s['rangePayOnline'] ?? true) !== false,
+        // The merchant's words below the minimum ({amount}, {remaining}); '' = the default.
+        'belowMinText' => cods_text($s['belowMinText'] ?? '', '', 80),
         'drawerPlacement' => cods_enum($s['drawerPlacement'] ?? '', ['replace', 'above', 'below'], 'above'),
         'comboPlacement' => cods_enum($s['comboPlacement'] ?? '', ['replace', 'above', 'below'], 'below'),
         'drawerSelector' => cods_selector($s['drawerSelector'] ?? ''),

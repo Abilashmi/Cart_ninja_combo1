@@ -1,5 +1,6 @@
 import { authenticate } from "../shopify.server";
 import { BASE_PHP_URL } from "../utils/api-helpers";
+import { confirmOtpPurchase } from "../services/otp-purchase.server";
 
 /**
  * Webhook: app_purchases_one_time_update
@@ -11,7 +12,7 @@ export async function action({ request }) {
   }
 
   try {
-    const { topic, shop, payload } = await authenticate.webhook(request);
+    const { shop, payload, admin } = await authenticate.webhook(request);
 
     if (!shop) {
       console.error("[Webhook] No shop found");
@@ -20,10 +21,24 @@ export async function action({ request }) {
 
     console.log(`[Webhook] app_purchases_one_time_update for ${shop}:`, payload);
 
-    const { id, status, name, price, decorated_return_url, cancelled_at } = payload;
+    // Shopify nests the purchase under app_purchase_one_time (snake_case).
+    const purchase = payload?.app_purchase_one_time || payload || {};
+    const { id, status, cancelled_at } = purchase;
+
+    // Prepaid OTP credits (COD → Customize → OTP SMS): add the codes once Shopify
+    // says it's paid. confirmOtpPurchase re-reads the status from Shopify and only
+    // credits a purchase BRIX recorded for this store, once (ref shopify:<id>).
+    if (String(purchase.name || '').startsWith('BRIX OTP SMS credits')) {
+      if (admin && purchase.admin_graphql_api_id) {
+        const result = await confirmOtpPurchase(admin, shop, purchase.admin_graphql_api_id)
+          .catch((err) => ({ error: err.message }));
+        console.log(`[Webhook] OTP credits purchase for ${shop}:`, JSON.stringify(result));
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
 
     // ===== HANDLE CHARGE STATUS UPDATES =====
-    if (status === "accepted") {
+    if (String(status).toLowerCase() === "accepted") {
       console.log(`[Webhook] Charge ${id} accepted for ${shop}`);
       // Charge was approved by customer, will be charged soon
       // You can send a notification or log this

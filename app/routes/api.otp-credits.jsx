@@ -1,7 +1,7 @@
-// The store's OTP credits for the reminder badge on every admin page
-// (components/shared/OtpCreditsBadge.jsx). Signed-in shop only. Returns
-// { show: false } when the store doesn't use BRIX's OTP wallet (its own
-// MSG91 keys, or the wallet isn't switched on for it), so no badge appears.
+// The store's OTP credits balance. Signed-in shop only. Nothing in the app calls
+// it since the floating credits badge was removed. Returns { show: false } when
+// the store doesn't use BRIX's OTP wallet (its own MSG91 keys, or the wallet
+// isn't switched on for it).
 import { authenticate } from '../shopify.server';
 import { getCodSecrets, msg91Creds, getOtpWalletSummary } from '../services/cod.server';
 import { otpWalletOn } from '../services/cod-sms.server';

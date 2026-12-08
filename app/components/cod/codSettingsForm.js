@@ -132,6 +132,8 @@ export function toForm(s) {
     shippingMode: ['advanced', 'shopify'].includes(s.shippingMode) ? s.shippingMode : 'simple',
     minOrder: numText(s.minOrder),
     maxOrder: numText(s.maxOrder),
+    rangePayOnline: s.rangePayOnline !== false,
+    belowMinText: s.belowMinText || '',
     // Partial COD (utils/partial-cod.shared.js).
     partialEnabled: Boolean(s.partialCod?.enabled),
     partialMode: ['percent', 'charges'].includes(s.partialCod?.mode) ? s.partialCod.mode : 'fixed',
@@ -140,6 +142,13 @@ export function toForm(s) {
     partialMinOrder: numText(s.partialCod?.minOrder ?? 0),
     partialMaxOrder: numText(s.partialCod?.maxOrder ?? 0),
     partialOnly: Boolean(s.partialCod?.only),
+    // Pay full amount online (settings.fullPay).
+    fullEnabled: Boolean(s.fullPay?.enabled),
+    fullMinOrder: numText(s.fullPay?.minOrder || ''),
+    fullMaxOrder: numText(s.fullPay?.maxOrder || ''),
+    fullMode: ['except', 'only'].includes(s.fullPay?.mode) ? s.fullPay.mode : 'all',
+    fullPicks: picksForm(s.fullPay),
+    fullOnly: Boolean(s.fullPay?.only),
     requireOtp: s.requireOtp,
     dailyLimitPerPhone: String(s.dailyLimitPerPhone),
     blockedPincodes: s.blockedPincodes.join(', '),
@@ -176,6 +185,7 @@ export function toForm(s) {
     metaPixelId: s.tracking?.metaPixelId || '',
     metaContentId: s.tracking?.metaContentId || 'shopify',
     dataLayer: s.tracking?.dataLayer !== false,
+    partialCodPurchase: s.tracking?.partialCodPurchase === true,
     // Write-only keys: '' = keep what's saved, a value = replace, null = remove.
     ga4ApiSecret: '',
     metaCapiToken: '',
@@ -216,6 +226,8 @@ export function toSettings(f) {
     shippingMode: f.shippingMode,
     minOrder: Number(f.minOrder) || 0,
     maxOrder: Number(f.maxOrder) || 0,
+    rangePayOnline: f.rangePayOnline,
+    belowMinText: f.belowMinText,
     requireOtp: f.requireOtp,
     dailyLimitPerPhone: Number(f.dailyLimitPerPhone) || 3,
     blockedPincodes: f.blockedPincodes,
@@ -277,8 +289,17 @@ export function toSettings(f) {
       metaPixelId: f.metaPixelId.trim(),
       metaContentId: f.metaContentId,
       dataLayer: f.dataLayer,
+      partialCodPurchase: f.partialCodPurchase === true,
     },
     productPayment: paymentSettings(f.pp),
+    fullPay: {
+      enabled: f.fullEnabled,
+      minOrder: Number(f.fullMinOrder) || 0,
+      maxOrder: Number(f.fullMaxOrder) || 0,
+      mode: f.fullMode,
+      ...f.fullPicks,
+      only: Boolean(f.fullOnly),
+    },
     partialCod: {
       enabled: f.partialEnabled,
       mode: f.partialMode,
@@ -297,7 +318,9 @@ export function formErrors(f) {
   ['codFee', 'codFeePercentFrom', 'shippingFee', 'freeShippingAbove', 'minOrder', 'maxOrder', 'couponMaxDiscount', 'codFeeOwnAmount'].forEach(money);
   if (f.codFeePercent !== '' && !(Number(f.codFeePercent) >= 0 && Number(f.codFeePercent) <= COD_FEE_PERCENT_MAX)) e.codFeePercent = `Enter 0 to ${COD_FEE_PERCENT_MAX}%, or leave it empty.`;
   if (!e.maxOrder && Number(f.maxOrder) > 0 && Number(f.minOrder) > Number(f.maxOrder)) e.maxOrder = 'Maximum must be more than the minimum.';
-  ['partialMinOrder', 'partialMaxOrder'].forEach(money);
+  ['partialMinOrder', 'partialMaxOrder', 'fullMinOrder', 'fullMaxOrder'].forEach(money);
+  if (!e.fullMaxOrder && Number(f.fullMaxOrder) > 0 && Number(f.fullMinOrder) > Number(f.fullMaxOrder)) e.fullMaxOrder = 'Maximum must be more than the minimum.';
+  if (f.fullEnabled && f.fullMode !== 'all' && nonePicked(f.fullPicks)) e.fullPicks = 'Choose at least one product or collection.';
   if (f.partialEnabled && f.partialMode === 'fixed' && !(Number(f.partialAmount) >= 1 && Number(f.partialAmount) <= 100000)) e.partialAmount = 'Enter an amount from ₹1 to ₹1,00,000.';
   if (f.partialEnabled && f.partialMode === 'percent' && !(Number(f.partialPercent) >= 1 && Number(f.partialPercent) <= 90)) e.partialPercent = 'Enter 1 to 90%.';
   if (!e.partialMaxOrder && Number(f.partialMaxOrder) > 0 && Number(f.partialMinOrder) > Number(f.partialMaxOrder)) e.partialMaxOrder = 'Maximum must be more than the minimum.';

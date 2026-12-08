@@ -347,7 +347,7 @@ export default function CodCheckoutPage() {
     {
       key: 'sms', state: !s.requireOtp ? 'info' : data.sms.configured ? 'done' : 'todo', title: 'Phone verification by SMS (optional)',
       text: !s.requireOtp ? 'OTP is off. Turn it on in Customize, Fraud protection, to cut fake orders.'
-        : "OTP is on, but no SMS provider is connected, so shoppers aren't asked for a code yet. Add your MSG91 keys in Customize → OTP SMS (MSG91).",
+        : "OTP is on, but no SMS provider is connected, so shoppers aren't asked for a code yet. Message the BRIX team in the chat to set up SMS.",
     },
   ];
   const openItems = checklist.filter((c) => c.state !== 'done');

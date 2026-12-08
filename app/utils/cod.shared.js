@@ -79,6 +79,10 @@ export const DEFAULT_COD_SETTINGS = Object.freeze({
   shippingMode: 'simple',
   minOrder: 0, // 0 = no minimum
   maxOrder: 0, // 0 = no maximum
+  // "Pay online" on the popup screen that refuses COD for the order value.
+  rangePayOnline: true,
+  // The merchant's words under the greyed COD button below the minimum ('' = the default).
+  belowMinText: '',
   requireOtp: true,
   dailyLimitPerPhone: 3,
   blockedPincodes: [],
@@ -169,6 +173,10 @@ export const DEFAULT_COD_SETTINGS = Object.freeze({
     metaPixelId: '',
     metaContentId: 'shopify', // shopify (shopify_IN_<product>_<variant>) | variant | sku
     dataLayer: true, // also push brix_cod_* events to GTM's dataLayer when present
+    // Partial COD orders: send Meta their full value as Purchase (only for
+    // stores with no other app sending Shopify checkout purchases to Meta),
+    // else as the custom event PartialCodOrder (cod-tracking.server.js).
+    partialCodPurchase: false,
   },
   // Product page payment selector (Pay Online / Cash on Delivery) and the
   // prepaid discount it advertises. See utils/product-payment.shared.js.
@@ -176,6 +184,18 @@ export const DEFAULT_COD_SETTINGS = Object.freeze({
   // Partial COD: a small advance paid online in Shopify checkout, the rest on
   // delivery (utils/partial-cod.shared.js, services/partial-cod.server.js).
   partialCod: DEFAULT_PARTIAL_COD,
+  // "Pay full amount online": a third choice in the popup's Payment step, next
+  // to Cash on Delivery and Part payment (it hands over to the store's normal
+  // checkout). Eligibility: fullPayFor below, decided by the server on the quote.
+  fullPay: Object.freeze({
+    enabled: false,
+    minOrder: 0, // order total range (the same total Partial COD's range uses), 0 = no limit
+    maxOrder: 0,
+    mode: 'all', // all | except | only the picked products / collections
+    products: [],
+    collections: [],
+    only: false, // where it's offered, neither COD nor Part payment is
+  }),
 });
 
 export const GA4_ID_RE = /^G-[A-Z0-9]{4,12}$/;
@@ -329,6 +349,21 @@ function sanitizeUnlisted(patch, base) {
   };
 }
 
+function sanitizeFullPay(patch, base) {
+  const q = patch && typeof patch === 'object' ? patch : {};
+  const b = base && typeof base === 'object' ? base : DEFAULT_COD_SETTINGS.fullPay;
+  const out = {
+    enabled: 'enabled' in q ? Boolean(q.enabled) : Boolean(b.enabled),
+    minOrder: 'minOrder' in q ? money(q.minOrder, 0) : money(b.minOrder, 0),
+    maxOrder: 'maxOrder' in q ? money(q.maxOrder, 0) : money(b.maxOrder, 0),
+    mode: COD_SHOW_ON_MODES.includes(q.mode) ? q.mode : COD_SHOW_ON_MODES.includes(b.mode) ? b.mode : 'all',
+    ...sanitizeCodPicks({ products: q.products ?? b.products, collections: q.collections ?? b.collections }, {}),
+    only: 'only' in q ? Boolean(q.only) : Boolean(b.only),
+  };
+  if (out.maxOrder > 0 && out.maxOrder < out.minOrder) out.maxOrder = out.minOrder;
+  return out;
+}
+
 // The number at the end of a gid ("gid://shopify/Product/42" → "42"), or the id itself.
 function numericId(value) {
   const m = /(\d{1,20})$/.exec(String(value ?? ''));
@@ -345,6 +380,23 @@ export function codPicksMatch(picks, product) {
   if (id && (picks?.products || []).some((p) => numericId(p.id) === id)) return true;
   const mine = new Set((product?.collections || []).map(numericId).filter(Boolean));
   return (picks?.collections || []).some((c) => mine.has(numericId(c.id)));
+}
+
+/**
+ * "Pay full amount online" for an order of `total` holding `products`
+ * ([{ id, collections }]): { offered, only }. `only` = the order can't be
+ * placed with Cash on Delivery or Part payment. One product the rules leave
+ * out takes the choice away from the whole order.
+ */
+export function fullPayFor(settings, { total, products = [] } = {}) {
+  const f = settings?.fullPay;
+  const value = Number(total);
+  let offered = Boolean(f?.enabled) && value > 0
+    && !(f.minOrder > 0 && value < f.minOrder)
+    && !(f.maxOrder > 0 && value > f.maxOrder);
+  if (offered && f.mode === 'except') offered = !products.some((p) => codPicksMatch(f, p));
+  if (offered && f.mode === 'only') offered = products.length > 0 && products.every((p) => codPicksMatch(f, p));
+  return { offered, only: offered && Boolean(f.only) };
 }
 
 /** Product pages: does this product's page show the COD button (productButton.showOn)? */
@@ -381,6 +433,8 @@ export function codRuleCollections(settings, surface) {
   if (u?.allow && u.mode === 'only') (u.collections || []).forEach((c) => out.add(c.id));
   const showOn = settings?.productButton?.showOn;
   if (surface === 'product' && showOn && showOn.mode !== 'all') (showOn.collections || []).forEach((c) => out.add(c.id));
+  const full = settings?.fullPay;
+  if (full?.enabled && full.mode !== 'all') (full.collections || []).forEach((c) => out.add(c.id));
   return [...out];
 }
 
@@ -506,6 +560,7 @@ export function sanitizeCodSettings(patch = {}, base = DEFAULT_COD_SETTINGS) {
     }
     if (META_CONTENT_ID_FORMATS.includes(t.metaContentId)) tracking.metaContentId = t.metaContentId;
     if ('dataLayer' in t) tracking.dataLayer = Boolean(t.dataLayer);
+    if ('partialCodPurchase' in t) tracking.partialCodPurchase = t.partialCodPurchase === true;
   }
   const has = (key) => Object.prototype.hasOwnProperty.call(p, key);
   const pick = (key, allowed) => (has(key) && allowed.includes(p[key]) ? p[key] : allowed.includes(b[key]) ? b[key] : DEFAULT_COD_SETTINGS[key]);
@@ -538,6 +593,10 @@ export function sanitizeCodSettings(patch = {}, base = DEFAULT_COD_SETTINGS) {
     shippingMode: pick('shippingMode', COD_SHIPPING_MODES),
     minOrder: has('minOrder') ? money(p.minOrder, b.minOrder) : money(b.minOrder),
     maxOrder: has('maxOrder') ? money(p.maxOrder, b.maxOrder) : money(b.maxOrder),
+    rangePayOnline: has('rangePayOnline') ? Boolean(p.rangePayOnline) : b.rangePayOnline !== false,
+    belowMinText: has('belowMinText')
+      ? (typeof p.belowMinText === 'string' ? p.belowMinText.replace(/\s+/g, ' ').trim().slice(0, 80) : '')
+      : String(b.belowMinText || ''),
     requireOtp: has('requireOtp') ? Boolean(p.requireOtp) : Boolean(b.requireOtp),
     dailyLimitPerPhone: int(has('dailyLimitPerPhone') ? p.dailyLimitPerPhone : b.dailyLimitPerPhone, 3, 1, 50),
     blockedPincodes: parsePincodes(has('blockedPincodes') ? p.blockedPincodes : b.blockedPincodes),
@@ -555,6 +614,7 @@ export function sanitizeCodSettings(patch = {}, base = DEFAULT_COD_SETTINGS) {
     tracking,
     productPayment: sanitizeProductPayment(p.productPayment, b.productPayment),
     partialCod: sanitizePartialCod(p.partialCod, b.partialCod),
+    fullPay: sanitizeFullPay(p.fullPay, b.fullPay),
   };
   return out;
 }
@@ -670,6 +730,18 @@ export function codCharges(settings, subtotal, shipping = null, productIds = nul
   shipping = money(shipping);
   const codFee = codFeeOf(settings, subtotal, productIds);
   return { shipping, codFee, total: money(shipping + codFee) };
+}
+
+/**
+ * The line under the greyed COD button below the minimum: the merchant's words
+ * with {amount} (the minimum) and {remaining} (how much more to add), or the
+ * default. brix_cod.js belowMinReason does the same on the storefront.
+ */
+export function belowMinMessage(settings, subtotal, format = formatInr) {
+  const own = String(settings.belowMinText || '').trim();
+  if (!own) return `Available on orders from ${format(settings.minOrder)}`;
+  const values = { amount: format(settings.minOrder), remaining: format(Math.max(0, Math.round((settings.minOrder - subtotal) * 100) / 100)) };
+  return own.replace(/\{\{?\s*(amount|remaining)\s*\}?\}/g, (all, key) => values[key]);
 }
 
 /**

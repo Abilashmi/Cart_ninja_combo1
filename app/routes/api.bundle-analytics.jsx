@@ -23,6 +23,12 @@ function buildDefaultAnalytics() {
 }
 
 export async function loader({ request }) {
+  // The storefront's CORS preflight (OPTIONS) is routed here, not to the
+  // action: answered by authenticate.admin it came back 410, so browsers
+  // dropped every combo page view / click event.
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
   const { session } = await authenticate.admin(request);
   const shop = session.shop;
   const url = new URL(request.url);

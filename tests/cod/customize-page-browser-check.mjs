@@ -17,6 +17,7 @@ fs.mkdirSync(OUT, { recursive: true });
 const STUBS = {
   'shopify.server': 'export const authenticate = {};',
   'plan-permissions.server': 'export const getShopPlan = () => {};',
+  'otp-purchase.server': 'export const startOtpPurchase = () => {}, confirmOtpPurchase = () => ({}), reconcileOtpPurchases = () => 0;',
   'currency.server': 'export const getShopCurrency = () => {};',
   'prepaid-discount-shopify.server': 'export const syncPrepaidDiscount = () => {}, prepaidRuntime = () => ({});',
   'cod.server': 'export class CodError extends Error {}; export const getCodSettings=()=>{}, getCodSettingsWithRuntime=()=>{}, saveCodSettings=()=>{}, syncCodRuntime=()=>{}, listCodOrders=()=>{}, summarizeCodOrders=()=>({}), getCodSecrets=()=>{}, getCodSecretsStatus=()=>{}, saveCodSecrets=()=>{}, msg91Creds=()=>({}), getCodShipping=()=>{}, saveCodShipping=()=>{}, loadUnlistedBlocked=()=>{}, getOtpWalletSummary=()=>{}, startOtpRecharge=()=>{};',
@@ -97,6 +98,8 @@ const data = {
   shipping: shippingFromSimple(settings), shippingStored: false, shippingLoadError: null,
   loadError: null, planState: scenario === 'warn' ? 'preview' : 'enabled', currencyCode: 'INR',
   sms: { configured: scenario === 'live', source: scenario === 'live' ? 'server' : null }, hasOrderScope: true,
+  // BRIX's OTP SMS, prepaid: 240 codes left.
+  wallet: { balancePaise: 12000, pricePaise: 50, messagesLeft: 240 },
   secretsStatus: { ga4ApiSecret: { set: false, last4: '' }, metaCapiToken: { set: true, last4: 'x9Zq' }, metaTestCode: { set: false, last4: '' } },
   couponOptions: [
     { code: 'SAVE10', title: 'Save 10%', summary: '10% off entire order • Minimum purchase of ₹999.00' },
@@ -520,6 +523,10 @@ if (scenario === 'live') {
 
   // Eligibility
   await openSec('Eligibility');
+  const rangePay = page.getByLabel('Show “Pay online” when the order is outside these amounts');
+  check('Order value: "Pay online" on the refusal screen is on by default', await rangePay.isChecked());
+  await rangePay.uncheck();
+  await page.getByLabel('Message below the minimum').fill('Add {remaining} more to order');
   const tagInput = page.getByLabel('Excluded product tags');
   await tagInput.fill('fragile');
   await page.locator('.bcod-tags').getByRole('button', { name: 'Add' }).click();
@@ -581,6 +588,18 @@ if (scenario === 'live') {
   check('Partial COD: badge On once switched on', await badge('Partial COD') === 'On');
   await shot('partial-cod');
 
+  // Full payment online: off by default; order value range, product rule, "Full payment only".
+  await openSec('Full payment online');
+  const fullBox = page.getByLabel('Offer “Pay full amount online”');
+  check('Full payment: off by default', !(await fullBox.isChecked()) && await badge('Full payment online') === 'Off');
+  await fullBox.check();
+  await page.getByLabel('Offer from order value').fill('300');
+  await page.getByLabel('Up to order value').fill('9000');
+  await page.waitForTimeout(100);
+  check('Full payment: badge On once switched on', await badge('Full payment online') === 'On');
+  check('Full payment: "Full payment only" off by default', !(await page.getByLabel('Full payment only').isChecked()));
+  await shot('full-payment');
+
   // Popup + coupons + tracking
   await openSec('Popup design');
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="90"><circle cx="45" cy="45" r="36" fill="#e11d48"/><text x="96" y="58" font-family="Arial" font-weight="700" font-size="40" fill="#111827">Acme Store</text></svg>';
@@ -597,9 +616,19 @@ if (scenario === 'live') {
 
   // OTP SMS
   await openSec('OTP SMS');
-  check('OTP SMS: says codes go from the BRIX server until the store adds its own keys', await page.getByText("sent from the BRIX server's MSG91 account").count() === 1);
-  await page.getByLabel('MSG91 auth key').fill('authKEY12345');
-  await page.getByLabel('OTP template ID').fill('tmpl6789');
+  check('OTP SMS: prepaid credits left', await page.getByText('240 codes', { exact: true }).count() === 1);
+  check('OTP SMS: no MSG91 keys and no Razorpay recharge', await page.getByLabel('MSG91 auth key').count() === 0 && await page.getByText('Razorpay').count() === 0);
+  // On / off button for phone verification (same setting as Fraud protection's checkbox).
+  const otpSwitch = page.getByRole('switch');
+  const wasOn = (await otpSwitch.getAttribute('aria-checked')) === 'true';
+  await otpSwitch.click();
+  check('OTP SMS: the on/off button flips phone verification', (await otpSwitch.getAttribute('aria-checked')) === String(!wasOn) && (await page.getByText(wasOn ? 'Off: no code is asked' : 'Shoppers enter an SMS code').count()) === 1, `${wasOn} -> ${await otpSwitch.getAttribute('aria-checked')} ${await otpSwitch.textContent()}`);
+  await otpSwitch.click();
+  check('OTP SMS: and back', (await otpSwitch.getAttribute('aria-checked')) === String(wasOn));
+  await page.getByLabel('Buy credits').selectOption('5000');
+  await page.getByRole('button', { name: 'Buy', exact: true }).click();
+  const buySubmitted = await page.evaluate(() => window.__SUBMITTED__);
+  check('OTP SMS: Buy asks Shopify for a one-time charge for the picked pack', JSON.stringify(JSON.parse(buySubmitted)) === JSON.stringify({ intent: 'otp_buy', codes: 5000 }), String(buySubmitted));
   await shot('sms');
   await openSec('Coupons');
   await page.getByLabel('Add one of your Shopify codes').selectOption('SAVE10');
@@ -656,8 +685,13 @@ if (scenario === 'live') {
   check('Save: Partial COD settings are sent',
     saved.partialCod?.enabled === true && saved.partialCod?.mode === 'fixed' && saved.partialCod?.amount === 75 && saved.partialCod?.percent === 10 && saved.partialCod?.minOrder === 500 && saved.partialCod?.only === true,
     JSON.stringify(saved.partialCod));
-  check('Save: the MSG91 keys go as write-only secrets, not in the settings',
-    submitted.secrets?.msg91AuthKey === 'authKEY12345' && submitted.secrets?.msg91TemplateId === 'tmpl6789' && !JSON.stringify(saved).includes('authKEY'), JSON.stringify(submitted.secrets));
+  check('Save: the below-minimum message is sent', saved.belowMinText === 'Add {remaining} more to order', String(saved.belowMinText));
+  check('Save: "Pay online" on the refusal screen is sent as off', saved.rangePayOnline === false, String(saved.rangePayOnline));
+  check('Save: Full payment settings are sent',
+    saved.fullPay?.enabled === true && saved.fullPay?.minOrder === 300 && saved.fullPay?.maxOrder === 9000 && saved.fullPay?.mode === 'all' && saved.fullPay?.only === false,
+    JSON.stringify(saved.fullPay));
+  check('Save: no MSG91 keys sent (hidden for stores without their own) and none in the settings',
+    !submitted.secrets?.msg91AuthKey && !submitted.secrets?.msg91TemplateId && !JSON.stringify(saved).includes('msg91'), JSON.stringify(submitted.secrets));
   check('Save: Buy it now text, Replace off and the Terms link are sent',
     saved.productButton?.buyNowText === 'Buy it now {price}' && saved.productButton?.replaceBuyNow === false && saved.productButton?.buyNowPlacement === 'below' && saved.sheet?.termsUrl === '/pages/terms'
     && saved.productButton?.buyNowSelector === '.hk-buy-now' && saved.drawerCheckoutText === 'Pay online {price}', JSON.stringify({ pb: saved.productButton, terms: saved.sheet?.termsUrl }));

@@ -13,7 +13,6 @@ import { getFeatureState } from "../config/plans";
 import { adminMessages, getAdminLanguage, resolveAdminLocale, shopifyLocaleFor } from "../i18n/admin.server";
 import { I18nProvider, useT } from "../i18n/admin";
 import SupportChat from "../components/support/SupportChat";
-import OtpCreditsBadge from "../components/shared/OtpCreditsBadge";
 import { getGuideState } from "../services/guide-state.server";
 import { GuideProvider } from "../components/guide/GuideProvider";
 import GuideShell from "../components/guide/GuideShell";
@@ -129,7 +128,6 @@ export default function App() {
                             </GuideShell>
                         </GuideProvider>
                         {/* "Need help setting up?" chat, BRIX AI first then the team (/internal/chat) */}
-                        <OtpCreditsBadge />
                         <SupportChat />
                     </PlanProvider>
                 </CurrencyProvider>

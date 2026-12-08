@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState } from 'react';
 import { codButtonColors, codButtonType } from './cod/codButtonLook';
-import { codPriceValues, fillPriceTags } from '../utils/price-tags.shared.js';
+import { codPriceValues, fillPriceTags, hasPriceTags } from '../utils/price-tags.shared.js';
 
 // BRIX COD Checkout: when a provider supplies { onCod }, the bar shows a
 // Cash on Delivery button next to Checkout. Provided by the storefront combo
@@ -404,10 +404,19 @@ export const CdoPreviewBar = ({
                   const codText = cod
                     ? fillPriceTags(
                       cod.look ? (cod.look.text || 'Cash on Delivery') : (cod.text || config.cod_btn_text || 'Cash on Delivery'),
-                      codPriceValues(finalPrice, cod.codFee || 0),
+                      // No prepaid offer in the builder: {prepaid_price} = the price.
+                      { ...codPriceValues(finalPrice, cod.codFee || 0), prepaid_price: finalPrice },
                       (n) => `${currencySymbol}${Number.isInteger(n) ? n : n.toFixed(2)}`,
                     )
                     : '';
+                  // The Checkout text's {price} / {prepaid_price} / {saving}, as combo-page.js fills them.
+                  const checkoutLabel = hasPriceTags(config.preview_checkout_btn_text)
+                    ? fillPriceTags(
+                      config.preview_checkout_btn_text,
+                      finalPrice > 0 ? { price: finalPrice, prepaid_price: finalPrice } : {},
+                      (n) => `${currencySymbol}${Number.isInteger(n) ? n : n.toFixed(2)}`,
+                    )
+                    : (config.preview_checkout_btn_text || 'Checkout');
                   const checkoutBtn = config.show_preview_checkout_btn !== false && !(codShown && placement === 'replace') && (
                   <button
                     type="button"
@@ -434,7 +443,7 @@ export const CdoPreviewBar = ({
                     }}
                     disabled={loading || !canOpenDrawer}
                   >
-                    {config.preview_checkout_btn_text || 'Checkout'}
+                    {checkoutLabel}
                   </button>
                   );
                   const codBtn = codShown && (

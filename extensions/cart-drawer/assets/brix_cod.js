@@ -119,6 +119,7 @@
     otp_invalid: ['error.cod.otp_invalid', 'Enter the 4-digit code from the SMS.'],
     partial_unavailable: ['error.cod.partial_unavailable', 'Part payment is not available for this order. Please choose Cash on Delivery or pay online.'],
     partial_required: ['error.cod.partial_required', 'This order needs a part payment online. Please choose Part payment.'],
+    full_required: ['error.cod.full_required', 'This order must be paid in full online. Please choose Pay online.'],
     otp_locked: ['error.cod.otp_locked', 'Too many wrong tries. Ask for a new code.'],
     otp_expired: ['error.cod.otp_expired', 'This code has expired. Ask for a new one.'],
     otp_wrong: ['error.cod.otp_wrong', 'That code doesn\'t match. {attemptsLeft, plural, one {# try left.} other {# tries left.}}'],
@@ -399,8 +400,9 @@
       purchase: { ga: 'purchase', meta: 'Purchase' },
     };
 
-    /** name: a key of EVENTS. quote: the latest quote. order: the placed order (purchase only). */
-    function send(cfg, name, quote, order) {
+    /** name: a key of EVENTS. quote: the latest quote. order: the placed order (purchase only).
+     *  opts.noMeta: GA4 / dataLayer only (Shopify checkout sends Meta its own). */
+    function send(cfg, name, quote, order, opts) {
       var ev = EVENTS[name];
       if (!ev || !quote) return;
       var t = (cfg && cfg.tracking) || {};
@@ -448,7 +450,7 @@
         }
       } catch (e) { /* never break the popup */ }
       try {
-        if (t.metaPixelId && c.marketing) {
+        if (t.metaPixelId && c.marketing && !(opts && opts.noMeta)) {
           ensureFbq(t.metaPixelId);
           var opts = order ? { eventID: 'brixcod_' + String(order.orderId || '').split('/').pop() } : undefined;
           window.fbq(ev.custom ? 'trackSingleCustom' : 'trackSingle', t.metaPixelId, ev.meta, meta, opts);
@@ -1007,10 +1009,10 @@
   };
 
   // Each funnel event once per popup (Track above; consent is checked there).
-  Sheet.prototype.track = function (name, order) {
+  Sheet.prototype.track = function (name, order, opts) {
     if (this.tracked[name]) return;
     this.tracked[name] = true;
-    Track.send(this.cfg, name, this.quote, order);
+    Track.send(this.cfg, name, this.quote, order, opts);
   };
 
   Sheet.prototype.otpFlow = function () { return Boolean(this.cfg.otpRequired); };
@@ -1084,11 +1086,17 @@
       : '';
   };
 
-  Sheet.prototype.fail = function (message) {
+  // The server turns "Pay online" off for a refusal (details.payOnline false,
+  // COD -> Customize -> Eligibility).
+  Sheet.prototype.refusalPayButton = function (res) {
+    return res && res.details && res.details.payOnline === false ? '' : this.payOnlineButton(bxT('storefront.cod.pay_online', 'Pay online'));
+  };
+
+  Sheet.prototype.fail = function (message, res) {
     this.frame(bxT('storefront.cod.title', 'Cash on Delivery'), null, null,
       '<div class="fail"><div class="ic">' + icon('alert', 28) + '</div>' +
       '<div class="n er" role="alert">' + esc(message || bxT('error.generic', 'Something went wrong. Please try again.')) + '</div></div>',
-      this.payOnlineButton(bxT('storefront.cod.pay_online', 'Pay online')) + '<button type="button" class="b s" data-act="close">' + esc(bxT('storefront.common.close', 'Close')) + '</button>');
+      this.refusalPayButton(res) + '<button type="button" class="b s" data-act="close">' + esc(bxT('storefront.common.close', 'Close')) + '</button>');
   };
 
   Sheet.prototype.setError = function (message) {
@@ -1169,7 +1177,7 @@
     this.loading(bxT('storefront.cod.checking', 'Checking Cash on Delivery\u2026'));
     api('quote', this.quoteBody(this.coupon, false)).then(function (json) {
       self.afterLoader(function () {
-        if (!json.success) { self.fail(errorText(json)); return; }
+        if (!json.success) { self.fail(errorText(json), json); return; }
         self.quote = json.quote;
         self.track('begin_checkout');
         self.go(self.otpFlow() && !self.validToken() ? 'phone' : 'address');
@@ -1371,7 +1379,7 @@
     api('quote', this.quoteBody(this.coupon, true)).then(function (json) {
       if (self.view !== 'review') return;
       if (!json.success) {
-        self.frame(bxT('storefront.cod.review_title', 'Review your order'), 'address', 'review', '<div class="n er" role="alert">' + icon('alert', 16) + '<span>' + esc(errorText(json)) + '</span></div>', self.payOnlineButton(bxT('storefront.cod.pay_online', 'Pay online')) + '<button type="button" class="b s" data-go="address">' + esc(bxT('storefront.cod.change_address', 'Change address')) + '</button>');
+        self.frame(bxT('storefront.cod.review_title', 'Review your order'), 'address', 'review', '<div class="n er" role="alert">' + icon('alert', 16) + '<span>' + esc(errorText(json)) + '</span></div>', self.refusalPayButton(json) + '<button type="button" class="b s" data-go="address">' + esc(bxT('storefront.cod.change_address', 'Change address')) + '</button>');
         return;
       }
       self.quote = json.quote;
@@ -1380,7 +1388,11 @@
       if (asked && self.delivery && self.delivery.option !== asked && !self.reviewNotice) {
         self.reviewNotice = bxT('storefront.cod.delivery_repicked', 'Your earlier delivery choice isn\'t available for this address, so we picked {option}.', { option: self.deliveryName() });
       }
-      self.track('add_payment_info');
+      // Where Partial COD or full payment is offered, AddPaymentInfo waits for
+      // the shopper's choice (placeOrder / payPartial / payFull): those go on to
+      // the store's checkout, which sends Meta its own, so Meta would count two.
+      var choices = self.payChoices(json.quote);
+      if (choices.length === 1 && choices[0] === 'cod') self.track('add_payment_info');
       if (json.quote.coupon && !json.quote.coupon.applied) {
         self.couponDraft = json.quote.coupon.code;
         self.couponError = json.quote.coupon.message || bxT('storefront.cod.coupon_left_off', '{code} can\'t be used on this order, so it was left off.', { code: json.quote.coupon.code });
@@ -1636,13 +1648,12 @@
 
   Sheet.prototype.renderReview = function (couponFailed) {
     var q = this.quote, fmt = this.fmt, a = this.addr;
-    // Partial COD: offered for this total? Picked? (this.payMode)
+    // The ways to pay this order, and the one picked (this.payMode).
     var split = partialSplit(this.cfg, q);
-    // "Only part payment": no full Cash on Delivery where Partial COD is offered.
-    var partialOnly = Boolean(split) && Boolean(this.cfg.partialCod && this.cfg.partialCod.only);
-    if (!split) this.payMode = 'cod';
-    else if (partialOnly) this.payMode = 'partial';
-    var partial = Boolean(split) && this.payMode === 'partial';
+    var choices = this.payChoices(q);
+    if (choices.indexOf(this.payMode) === -1) this.payMode = choices[0];
+    var partial = this.payMode === 'partial';
+    var full = this.payMode === 'full';
     var prevBody = this.sh.querySelector('.bd');
     var scrollTop = prevBody ? prevBody.scrollTop : 0;
     var rows = '<div class="rows">' +
@@ -1663,32 +1674,53 @@
     // The coupon card already shows its saving; this banner is for automatic discounts.
     var autoSaving = (q.comboDiscount || 0) + (q.packDiscount || 0) + (q.coupon && q.coupon.applied ? 0 : q.discounts);
     var save = autoSaving > 0 ? '<div class="save">' + icon('tag', 16) + esc(bxT('storefront.cod.saving_order', 'You\'re saving {amount} on this order', { amount: fmt(autoSaving) })) + '</div>' : '';
+    if (full) {
+      // Paying online: only the items are certain here; the checkout works out
+      // discounts, shipping and tax itself, and there's no COD fee.
+      rows = '<div class="rows"><div><span>' + esc(bxT('storefront.cod.items', 'Items')) + '</span><span class="num">' + fmt(q.itemsTotal) + '</span></div>' +
+        '<div class="mu"><span>' + esc(bxT('storefront.cod.full_totals', 'Your final total is shown at checkout.')) + '</span></div></div>';
+      save = '';
+    }
     var nudge = this.cfg.prepaidNudgeText && typeof this.opts.onPayOnline === 'function'
       ? '<div class="nud">' + icon('card', 22) + '<div class="cb">' + esc(this.cfg.prepaidNudgeText) + '</div><button type="button" class="b" data-act="online">' + esc(bxT('storefront.cod.pay_online', 'Pay online')) + '</button></div>' : '';
     var ship = '<div class="card plain">' + icon('pin', 20, ' class="ic"') + '<div class="cb"><b>' + esc(a.name) + '</b>' +
       esc(a.address1) + (a.address2 ? ', ' + esc(a.address2) : '') + '<br>' + esc(a.city) + ', ' + esc(a.state) + ' ' + esc(a.pincode) +
       '<br><span dir="ltr">+91 ' + esc(prettyPhone(this.phone)) + '</span></div><button type="button" class="lk" data-go="address">' + esc(bxT('storefront.common.edit', 'Edit')) + '</button></div>';
-    var pay = '<div class="pay"><div class="ic">' + icon('cash', 20) + '</div><div class="cb"><b>' + esc(bxT('storefront.cod.title', 'Cash on Delivery')) + '</b>' + esc(bxT('storefront.cod.pay_when_arrives', 'Pay {amount} when your order arrives', { amount: fmt(q.total) })) + '</div>' +
-      icon('checkCircle', 22, ' style="color:#12b76a;flex:none"') + '</div>';
+    var self = this;
     var partialNote = partial ? '<p class="mu" style="margin:0 0 4px;font-size:12.5px">' + esc(bxT('storefront.cod.partial_note', 'You\'ll pay {advance} in the store\'s secure checkout. Keep {balance} ready at delivery.', { advance: split ? fmt(split.advance) : '', balance: split ? fmt(split.balance) : '' })) + '</p>' : '';
-    if (partialOnly) {
-      // The only way to pay: the advance now online + the rest on delivery.
-      pay = '<div class="pay"><div class="ic">' + icon('card', 20) + '</div><div class="cb"><b>' + esc(bxT('storefront.cod.partial_title', 'Part payment')) + '</b>' + esc(bxT('storefront.cod.partial_desc', 'Pay {advance} now online, {balance} on delivery', { advance: fmt(split.advance), balance: fmt(split.balance) })) + '</div>' +
-        icon('checkCircle', 22, ' style="color:#12b76a;flex:none"') + '</div>' + partialNote;
-    } else if (split) {
-      // Two choices: the whole amount on delivery, or the advance now online + the rest on delivery.
-      pay = '<button type="button" class="pay" data-act="pay-mode" data-mode="cod" aria-pressed="' + String(!partial) + '"><span class="rd"></span><div class="ic">' + icon('cash', 20) + '</div><div class="cb"><b>' + esc(bxT('storefront.cod.title', 'Cash on Delivery')) + '</b>' + esc(bxT('storefront.cod.pay_when_arrives', 'Pay {amount} when your order arrives', { amount: fmt(q.total) })) + '</div></button>' +
-        '<button type="button" class="pay" data-act="pay-mode" data-mode="partial" aria-pressed="' + String(partial) + '"><span class="rd"></span><div class="ic">' + icon('card', 20) + '</div><div class="cb"><b>' + esc(bxT('storefront.cod.partial_title', 'Part payment')) + '</b>' + esc(bxT('storefront.cod.partial_desc', 'Pay {advance} now online, {balance} on delivery', { advance: fmt(split.advance), balance: fmt(split.balance) })) + '</div></button>' +
-        partialNote;
-    }
+    var fullNote = full ? '<p class="mu" style="margin:0 0 4px;font-size:12.5px">' + esc(bxT('storefront.cod.full_note', 'You\'ll pay in the store\'s secure checkout. Add any coupon code there.')) + '</p>' : '';
+    // One card per way to pay: radio cards when there's a choice.
+    var cards = choices.map(function (mode) {
+      var title, desc, ico = 'card';
+      if (mode === 'cod') {
+        ico = 'cash';
+        title = bxT('storefront.cod.title', 'Cash on Delivery');
+        desc = bxT('storefront.cod.pay_when_arrives', 'Pay {amount} when your order arrives', { amount: fmt(q.total) });
+      } else if (mode === 'partial') {
+        title = bxT('storefront.cod.partial_title', 'Part payment');
+        desc = bxT('storefront.cod.partial_desc', 'Pay {advance} now online, {balance} on delivery', { advance: fmt(split.advance), balance: fmt(split.balance) });
+      } else {
+        title = bxT('storefront.cod.full_title', 'Pay full amount online');
+        // No amount: the checkout works out the discount and shipping itself.
+        desc = self.hasPrepaidOffer()
+          ? bxT('storefront.cod.full_desc_prepaid', 'No COD fee. Online payment offers apply at checkout.')
+          : bxT('storefront.cod.full_desc', 'No COD fee. Pay securely at checkout.');
+      }
+      var body = '<div class="ic">' + icon(ico, 20) + '</div><div class="cb"><b>' + esc(title) + '</b>' + esc(desc) + '</div>';
+      return choices.length > 1
+        ? '<button type="button" class="pay" data-act="pay-mode" data-mode="' + mode + '" aria-pressed="' + String(mode === self.payMode) + '"><span class="rd"></span>' + body + '</button>'
+        : '<div class="pay">' + body + icon('checkCircle', 22, ' style="color:#12b76a;flex:none"') + '</div>';
+    });
+    var pay = cards.join('') + partialNote + fullNote;
     this.frame(bxT('storefront.cod.review_title', 'Review your order'), 'address', 'review',
-      this.lineList(q) + this.couponBlock() + save + rows +
-      '<div class="ttl">' + esc(bxT('storefront.cod.deliver_to', 'Deliver to')) + '</div>' + ship + this.deliveryBlock() +
-      '<div class="ttl">' + esc(bxT('storefront.cod.payment', 'Payment')) + '</div>' + pay + nudge + '<div data-err></div>',
+      this.lineList(q) + (full ? '' : this.couponBlock()) + save + rows +
+      '<div class="ttl">' + esc(bxT('storefront.cod.deliver_to', 'Deliver to')) + '</div>' + ship + (full ? '' : this.deliveryBlock()) +
+      '<div class="ttl">' + esc(bxT('storefront.cod.payment', 'Payment')) + '</div>' + pay + (choices.indexOf('full') === -1 ? nudge : '') + '<div data-err></div>',
       '<label class="agr"><input type="checkbox" name="policy"' + (this.policyOk ? ' checked' : '') + '>' +
       '<span>' + bxHtml('storefront.cod.agree', 'I agree to the {terms}', 'terms', '<a href="' + esc(termsUrl(this.cfg)) + '" target="_blank" rel="noopener">' + esc(bxT('storefront.cod.terms', 'Terms and conditions')) + '</a>') + '</span></label>' +
       '<button type="submit" class="b p">' + (partial
         ? esc(bxT('storefront.cod.partial_button', 'Pay {amount} now', { amount: fmt(split.advance) }))
+        : full ? esc(bxT('storefront.cod.pay_online', 'Pay online'))
         : esc(bxT('storefront.cod.place_order', 'Place COD order')) + ' \u00b7 ' + fmt(q.total)) + '</button>');
     this.submitAction = 'place';
     var body = this.sh.querySelector('.bd');
@@ -1747,7 +1779,7 @@
       if (typeof cb === 'function') { try { cb(); } catch (err) { /* caller */ } }
       return;
     }
-    if (act === 'pay-mode') { this.payMode = t.getAttribute('data-mode') === 'partial' ? 'partial' : 'cod'; this.setError(''); this.renderReview(); return; }
+    if (act === 'pay-mode') { this.payMode = t.getAttribute('data-mode'); this.setError(''); this.renderReview(); return; }
     if (act === 'resend') { this.sendCode(true); return; }
     if (act === 'summary') {
       var box = t.closest('.sum');
@@ -1841,7 +1873,9 @@
     if (this.submitAction === 'place') {
       var active = (this.shadow && this.shadow.activeElement) || document.activeElement;
       if (active && active.name === 'coupon') return this.applyCoupon();
-      if (this.payMode === 'partial' && this.quote && partialSplit(this.cfg, this.quote)) return this.payPartial();
+      var choices = this.quote ? this.payChoices(this.quote) : [];
+      if (this.payMode === 'full' && choices.indexOf('full') !== -1) return this.payFull();
+      if (this.payMode === 'partial' && choices.indexOf('partial') !== -1) return this.payPartial();
       return this.placeOrder();
     }
   };
@@ -1946,6 +1980,7 @@
       return;
     }
     this.setError('');
+    this.track('add_payment_info');
     this.setBusy(true, bxT('storefront.cod.placing', 'Placing your order\u2026'));
     api('order', {
       surface: this.opts.surface,
@@ -1984,6 +2019,44 @@
     });
   };
 
+  // How this order can be paid, in the order shown: 'cod', 'partial', 'full'.
+  // The server says whether full payment is offered (quote.fullPay, worked out
+  // from the order's total and products) and whether it is the only way.
+  Sheet.prototype.payChoices = function (q) {
+    var full = Boolean(q && q.fullPay && q.fullPay.offered) && typeof this.opts.onPayOnline === 'function';
+    if (full && q.fullPay.only) return ['full'];
+    var split = partialSplit(this.cfg, q);
+    // "Only part payment": no full Cash on Delivery where Partial COD is offered.
+    var list = split && this.cfg.partialCod && this.cfg.partialCod.only ? ['partial'] : split ? ['cod', 'partial'] : ['cod'];
+    if (full) list.push('full');
+    return list;
+  };
+
+  // The store offers a discount for paying online (productPayment.prepaid).
+  Sheet.prototype.hasPrepaidOffer = function () {
+    return Boolean(paymentValue && paymentValue.prepaid);
+  };
+
+  // The terms box, before anything is placed or paid.
+  Sheet.prototype.termsAgreed = function () {
+    var policy = this.sh.querySelector('[name="policy"]');
+    if (!policy || policy.checked) return true;
+    this.setError(bxT('storefront.cod.need_terms', 'Please agree to the Terms and conditions to place your order.'));
+    policy.parentNode.classList.add('bad');
+    vibrate(50);
+    return false;
+  };
+
+  // "Pay full amount online": this surface's normal online checkout (Shopify,
+  // Shiprocket, GoKwik), the same hand-over as the "Pay online" button.
+  Sheet.prototype.payFull = function () {
+    if (!this.termsAgreed()) return;
+    this.track('add_payment_info', null, { noMeta: true });
+    var cb = this.opts.onPayOnline;
+    this.close();
+    if (typeof cb === 'function') { try { cb(); } catch (err) { /* caller */ } }
+  };
+
   // Partial COD: the app server prices the order like a COD order and makes a
   // one-time code that leaves only the advance to pay (app/services/
   // partial-cod.server.js). Shopify checkout then opens for these items with
@@ -2001,6 +2074,8 @@
       return;
     }
     this.setError('');
+    // GA4 / GTM still get it; Meta gets Shopify checkout's own AddPaymentInfo.
+    this.track('add_payment_info', null, { noMeta: true });
     this.setBusy(true, bxT('storefront.cod.opening_checkout', 'Opening secure checkout\u2026'));
     api('partial-cod', {
       surface: this.opts.surface,
@@ -2010,6 +2085,8 @@
       cartAttributes: this.cartAttributes,
       address: this.addr,
       delivery: this.delivery,
+      // Meta gets the order's full value once BRIX adds the balance (server side).
+      track: Track.context(),
     }).then(function (json) {
       if (!json.success || !json.code) {
         self.setBusy(false);
@@ -2159,7 +2236,19 @@
       return {
         text: text,
         // The text for the combo's price, with its price tags filled in.
-        label: function (price) { return codLabel(cfg, text, price); },
+        // extra = { prepaid_price, saving } from comboPrepaid (else both
+        // follow the price: no saving claimed).
+        label: function (price, extra) {
+          if (!hasPriceTags(text)) return text;
+          var fee = codFeeFor(cfg, price);
+          var values = price == null || !isFinite(Number(price)) ? { cod_fee: fee }
+            : withPartialTag({ price: Number(price), prepaid_price: Number(price), saving: null, cod_fee: fee, cod_price: Math.round((Number(price) + fee) * 100) / 100 }, cfg);
+          if (extra && extra.prepaid_price != null && isFinite(Number(extra.prepaid_price))) {
+            values.prepaid_price = Number(extra.prepaid_price);
+            values.saving = extra.saving > 0 ? Number(extra.saving) : null;
+          }
+          return priceTags(text, values, shopperMoney());
+        },
         // Where it goes next to the combo's Checkout: replace | above | below.
         placement: PLACEMENTS.indexOf(cfg.comboPlacement) !== -1 ? cfg.comboPlacement : 'below',
         codFee: cfg.codFee > 0 ? Number(cfg.codFee) : 0,
@@ -2169,6 +2258,31 @@
         css: buttonPaint(look) + 'border:none;border-radius:' + r + 'px;' + buttonType(look),
       };
     });
+  }
+
+  // The prepaid offer for combo pages (combo-page.js fills {prepaid_price} /
+  // {saving} in its Checkout and COD texts with it), or null when there is
+  // none: { showOnly, excludedProducts, excludedCollections (numeric ids), saving(base) }.
+  // saving(base) = what the prepaid discount takes off `base`, the combo's
+  // lines that get it (the page leaves out live box lines, left-out
+  // products / collections); worked out like the product page (minimum, cap,
+  // currency). Works with COD off too: the offer is sent on its own.
+  function comboPrepaid() {
+    return loadConfig().then(function () {
+      var pre = paymentValue && paymentValue.prepaid;
+      if (!pre) return null;
+      var active = (window.Shopify && window.Shopify.currency && window.Shopify.currency.active) || CURRENCY;
+      var matches = Boolean(pre.currency && pre.currency === active);
+      return {
+        showOnly: pre.showOnly === true,
+        excludedProducts: (Array.isArray(pre.excludedProducts) ? pre.excludedProducts : []).map(String),
+        excludedCollections: (Array.isArray(pre.excludedCollections) ? pre.excludedCollections : []).map(String),
+        saving: function (base) {
+          var pr = Pay.pricing(base, 1, pre, 0, matches);
+          return pr.qualifies ? pr.savings : 0;
+        },
+      };
+    }).catch(function () { return null; });
   }
 
   // No "+₹40 Cash on Delivery Fee" line under the COD buttons: the fee shows
@@ -2332,6 +2446,15 @@
 
   /* --- one drawer button, shared by the BRIX drawer and theme drawers --- */
 
+  // Why COD is greyed out below the minimum: the merchant's words (COD ->
+  // Customize -> Eligibility) with {amount} / {remaining}, else the default.
+  function belowMinReason(cfg, subtotal, fmt) {
+    var own = String(cfg.belowMinText || '').trim();
+    if (!own) return bxT('storefront.cod.min_order', 'Available on orders from {amount}', { amount: fmt(cfg.minOrder) });
+    var values = { amount: fmt(cfg.minOrder), remaining: fmt(Math.max(0, Math.round((cfg.minOrder - subtotal) * 100) / 100)) };
+    return own.replace(/\{\{?\s*(amount|remaining)\s*\}?\}/g, function (all, key) { return values[key]; });
+  }
+
   // What the drawer's COD button shows for this cart: null = no button,
   // { reason } = shown but unavailable, else { sub } = usable.
   function drawerState(cfg, cart, excluded, fmt) {
@@ -2343,9 +2466,12 @@
       return p._brixReward === 'true' ? sum : sum + (Number(it.final_line_price) || 0);
     }, 0) / 100;
     var reason = '';
+    var belowMin = false;
     if (cartHasCheckoutOnlyLines(cart)) reason = bxT('storefront.cod.not_with_packs', 'Not available with free gifts');
-    else if (cfg.minOrder > 0 && subtotal < cfg.minOrder) reason = bxT('storefront.cod.min_order', 'Available on orders from {amount}', { amount: fmt(cfg.minOrder) });
-    else if (cfg.maxOrder > 0 && subtotal > cfg.maxOrder) reason = bxT('storefront.cod.max_order', 'Available on orders up to {amount}', { amount: fmt(cfg.maxOrder) });
+    else if (cfg.minOrder > 0 && subtotal < cfg.minOrder) {
+      belowMin = true;
+      reason = belowMinReason(cfg, subtotal, fmt);
+    } else if (cfg.maxOrder > 0 && subtotal > cfg.maxOrder) reason = bxT('storefront.cod.max_order', 'Available on orders up to {amount}', { amount: fmt(cfg.maxOrder) });
     // total: what the cart costs after its discounts (shown in price tags).
     // codTotal: the same without the prepaid discount, which COD never gets.
     var total = isFinite(Number(cart.total_price)) ? Number(cart.total_price) / 100 : subtotal;
@@ -2356,7 +2482,7 @@
     total = Math.round((total - shownSaving) * 100) / 100;
     var saving = Math.round((codTotal - total) * 100) / 100;
     var ids = cartProductIds(cart);
-    return reason ? { reason: reason, subtotal: subtotal, total: total, codTotal: codTotal, saving: saving, ids: ids } : { sub: '', subtotal: subtotal, total: total, codTotal: codTotal, saving: saving, ids: ids };
+    return reason ? { reason: reason, belowMin: belowMin, subtotal: subtotal, total: total, codTotal: codTotal, saving: saving, ids: ids } : { sub: '', subtotal: subtotal, total: total, codTotal: codTotal, saving: saving, ids: ids };
   }
 
   // Show-only prepaid (paymentValue.prepaid.showOnly): the saving the online
@@ -2440,11 +2566,15 @@
   // Draws the COD button into `slot` next to a drawer's Checkout, where the
   // merchant chose. `place` = { anchor, checkout }: the slot goes before or
   // after `anchor`; `checkout` is what "Replace Checkout" hides. Checkout is
-  // only hidden while a usable COD button shows: when COD can't be used for
-  // this cart, shoppers always keep their normal Checkout.
+  // hidden while a usable COD button shows: when COD can't be used for this
+  // cart, shoppers keep their normal Checkout. The one exception is the
+  // merchant's own: online payment off outside the order value (rangePayOnline
+  // false) also hides Checkout below the minimum, whatever the placement. Never
+  // above the maximum or for gift carts, which could then not be bought at all.
   function paintDrawerSlot(slot, cfg, state, place, onOpen, gap) {
     var where = placementOf(cfg);
-    var replace = where === 'replace' && Boolean(state && !state.reason && place);
+    var blocked = Boolean(state && state.belowMin && cfg.rangePayOnline === false && place);
+    var replace = blocked || (where === 'replace' && Boolean(state && !state.reason && place));
     if (place && place.anchor && place.anchor.parentNode) {
       var a = place.anchor;
       if (where === 'below') { if (a.nextSibling !== slot) a.parentNode.insertBefore(slot, a.nextSibling); }
@@ -3597,7 +3727,7 @@
       var cfg = st.cfg;
       if (!st.pp.cod.enabled || !cfg || st.codOff) return { shown: false };
       if (st.excluded) return cfg.excludedBehavior === 'hide' ? { shown: false } : { shown: true, reason: bxT('storefront.cod.not_for_product', 'Not available for this product') };
-      if (subtotal != null && cfg.minOrder > 0 && subtotal < cfg.minOrder) return { shown: true, reason: bxT('storefront.cod.min_order', 'Available on orders from {amount}', { amount: st.fmt(cfg.minOrder) }) };
+      if (subtotal != null && cfg.minOrder > 0 && subtotal < cfg.minOrder) return { shown: true, reason: belowMinReason(cfg, subtotal, st.fmt) };
       if (subtotal != null && cfg.maxOrder > 0 && subtotal > cfg.maxOrder) return { shown: true, reason: bxT('storefront.cod.max_order', 'Available on orders up to {amount}', { amount: st.fmt(cfg.maxOrder) }) };
       return { shown: true };
     }
@@ -4003,6 +4133,7 @@
     isAvailable: isAvailable,
     config: loadConfig,
     comboButton: comboButton,
+    comboPrepaid: comboPrepaid,
     mountDrawerButton: mountDrawerButton,
     paymentSnapshot: Pay.snapshot,
     prepaidCartCode: prepaidCartCode,

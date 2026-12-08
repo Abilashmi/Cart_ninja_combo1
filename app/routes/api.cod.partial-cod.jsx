@@ -1,4 +1,4 @@
-import { CodError, cleanDeliveryChoice, codErrorResponse } from '../services/cod.server';
+import { CodError, cleanDeliveryChoice, clientIp, clientUa, codErrorResponse } from '../services/cod.server';
 import {
   COD_CORS_HEADERS, assertLive, corsPreflight, limitByIp, loadCodContext, ok, parseShop, parseSurface, readJson,
 } from '../services/cod-storefront.server';
@@ -7,7 +7,7 @@ import { normalizeLines, validateAddress } from '../utils/cod.shared.js';
 
 /**
  * POST /api/cod/partial-cod (through php_backend/cod_checkout.php)
- *   { shop, surface, items, coupon?, address, delivery?, cartCodes?, cartAttributes? }
+ *   { shop, surface, items, coupon?, address, delivery?, cartCodes?, cartAttributes?, track? }
  * → { code, advance, balance, total, currency, endsAt }
  *
  * Partial COD from the COD popup's review step: the same order the popup
@@ -49,6 +49,10 @@ export async function action({ request }) {
       cartAttributes: body.cartAttributes,
       shipping: ctx.shipping,
       delivery: cleanDeliveryChoice(body.delivery),
+      // For Meta once the order comes in (the order's full value; cod-tracking.server.js).
+      track: body.track,
+      clientIp: clientIp(request),
+      userAgent: clientUa(request),
     });
     return ok(result);
   } catch (error) {

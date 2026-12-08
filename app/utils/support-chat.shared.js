@@ -105,3 +105,29 @@ export function cleanMessage(body) {
   return String(body ?? '').replace(/\r\n?/g, '\n').split('\n').map((line) => line.replace(/\s+/g, ' ').trim()).join('\n')
     .replace(/\n{3,}/g, '\n\n').trim().slice(0, CHAT_MESSAGE_MAX);
 }
+
+export const CHAT_LINKS_MAX = 3;
+export const CHAT_LINK_LABEL_MAX = 40;
+
+/**
+ * Link buttons on a team reply (the Partner Dashboard's `message.buttons`):
+ * at most 3, each { label, url } with a non-empty label (trimmed to 40
+ * characters) and an http(s) URL; anything else (javascript:, data:, no
+ * label) is dropped. [] when there are none.
+ */
+export function cleanLinks(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const b of raw) {
+    if (out.length >= CHAT_LINKS_MAX) break;
+    if (!b || typeof b !== 'object') continue;
+    const label = String(b.label ?? '').replace(/\s+/g, ' ').trim().slice(0, CHAT_LINK_LABEL_MAX).trim();
+    const url = String(b.url ?? '').trim();
+    if (!label || url.length > 2000 || !/^https?:\/\//i.test(url)) continue;
+    let parsed;
+    try { parsed = new URL(url); } catch { continue; }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+    out.push({ label, url });
+  }
+  return out;
+}

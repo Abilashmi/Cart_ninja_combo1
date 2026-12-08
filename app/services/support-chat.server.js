@@ -6,8 +6,10 @@
  * answers from /internal/chat (routes/internal.chat*.jsx). A team reply, or
  * the merchant asking for a person, stops the AI in that chat.
  *
- * Chats handed to the team also go to the Brix Partner Dashboard as tickets
- * (services/brix-dashboard.server.js); its webhook brings replies back.
+ * Every chat also goes to the Brix Partner Dashboard as a ticket
+ * (services/brix-dashboard.server.js), the AI's answers included, so the
+ * team sees each store's questions; its webhook brings replies (and their
+ * link buttons) back.
  *
  * Every function takes `deps` ({ db, llm, now, forward }) so the tests can
  * run it on fakes.
@@ -15,9 +17,9 @@
 import { getDb } from './db.server';
 import { callLlm } from './ai-llm.server';
 import { SUPPORT_GUIDE } from './support-chat-knowledge';
-import { forwardChat, transcript } from './brix-dashboard.server';
+import { dashboardEnabled, forwardChat, ticketText } from './brix-dashboard.server';
 import {
-  DEFAULT_CHAT_SETTINGS, cleanMessage, publicChatSettings, sanitizeChatSettings, teamOnline,
+  DEFAULT_CHAT_SETTINGS, cleanLinks, cleanMessage, publicChatSettings, sanitizeChatSettings, teamOnline,
 } from '../utils/support-chat.shared.js';
 
 export const AI_AUTHOR = 'BRIX AI';
@@ -27,22 +29,48 @@ const CONTEXT_TTL_MS = 10 * 60_000;
 
 const sqlTime = (d) => new Date(d).toISOString().slice(0, 19).replace('T', ' ');
 const resolve = (deps = {}) => ({
-  db: deps.db || getDb(), llm: deps.llm || callLlm, now: deps.now || (() => new Date()), forward: deps.forward || forwardChat,
+  db: deps.db || getDb(),
+  llm: deps.llm || callLlm,
+  now: deps.now || (() => new Date()),
+  forward: deps.forward || forwardChat,
+  forwardOn: deps.forward ? () => true : dashboardEnabled,
 });
 
 /**
- * Hands the chat to the Partner Dashboard ticket (in the background): the
- * chat so far on the first hand-off, and after a "Hand back to AI" only what
- * came after the team's last reply (the ticket already has the rest).
+ * Sends the chat's new messages to its Partner Dashboard ticket: everything
+ * after `dash_sent_id` (the last message already sent), the merchant's, BRIX
+ * AI's answers and hand-over notes (team replies come from the dashboard, so
+ * they're skipped). The first send carries the store details and the chat so
+ * far, so chats from before this existed arrive whole. The range is claimed
+ * with a compare-and-set, so two sends at once never post a message twice;
+ * a failed post puts the pointer back for the next send. Never throws.
  */
-async function sendToTeamInbox(conv, deps) {
-  const { forward } = resolve(deps);
-  const fresh = (await getConversation(conv.id, deps)) || conv;
-  const messages = await listMessages(conv.id, {}, deps);
-  let lastTeam = -1;
-  messages.forEach((m, i) => { if (m.sender === 'team') lastTeam = i; });
-  void forward(fresh, transcript(messages.slice(lastTeam + 1))).catch(() => {});
+async function syncTicket(convId, deps) {
+  const { db, forward, forwardOn } = resolve(deps);
+  if (!forwardOn()) return false;
+  const claim = 'UPDATE support_chat_conversations SET dash_sent_id = ? WHERE id = ? AND dash_sent_id = ?';
+  try {
+    for (let tries = 0; tries < 3; tries += 1) {
+      const conv = await getConversation(convId, deps);
+      if (!conv) return false;
+      const from = conv.dashSentId;
+      const messages = await listMessages(conv.id, { after: from }, deps);
+      if (!messages.length) return true;
+      const to = messages[messages.length - 1].id;
+      const [res] = await db.execute(claim, [to, conv.id, from]);
+      if (!Number(res?.affectedRows)) continue; // another send took it: look again
+      const text = ticketText(messages.filter((m) => m.sender !== 'team'), { first: !from, context: conv.context, shop: conv.shop });
+      if (!text) return true;
+      const ok = await forward(conv, text).catch(() => false);
+      if (!ok) await db.execute(claim, [from, conv.id, to]);
+      return ok;
+    }
+  } catch (e) {
+    console.error('[support-chat] ticket sync failed:', e.message);
+  }
+  return false;
 }
+const sendToTicket = (convId, deps) => { void syncTicket(convId, deps); };
 
 const ensured = new WeakSet();
 async function ensureTables(db) {
@@ -59,6 +87,7 @@ async function ensureTables(db) {
     last_preview VARCHAR(200) NOT NULL DEFAULT '',
     context MEDIUMTEXT NULL,
     context_at DATETIME NULL,
+    dash_sent_id BIGINT NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL,
     PRIMARY KEY (id),
     UNIQUE KEY uniq_shop (shop),
@@ -70,6 +99,7 @@ async function ensureTables(db) {
     sender VARCHAR(10) NOT NULL,
     author VARCHAR(80) NOT NULL DEFAULT '',
     body TEXT NOT NULL,
+    links TEXT NULL,
     created_at DATETIME NOT NULL,
     PRIMARY KEY (id),
     KEY idx_conv (conversation_id, id)
@@ -80,7 +110,22 @@ async function ensureTables(db) {
     updated_at DATETIME NOT NULL,
     PRIMARY KEY (id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  // Columns added after the tables first went live. information_schema takes
+  // no table lock, so the usual path is one SELECT and no ALTER
+  // (see ensureColumns in cart-config-writes.server.js for why that matters).
+  await addMissingColumns(db, 'support_chat_messages', [['links', 'links TEXT NULL']]);
+  await addMissingColumns(db, 'support_chat_conversations', [['dash_sent_id', 'dash_sent_id BIGINT NOT NULL DEFAULT 0']]);
   ensured.add(db);
+}
+
+async function addMissingColumns(db, table, defs) {
+  const [rows] = await db.execute(
+    'SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+    [table],
+  );
+  const have = new Set((rows || []).map((r) => String(r.COLUMN_NAME ?? r.column_name ?? '').toLowerCase()));
+  const missing = defs.filter(([name]) => !have.has(name));
+  if (missing.length) await db.execute(`ALTER TABLE \`${table}\` ${missing.map(([, ddl]) => `ADD COLUMN ${ddl}`).join(', ')}`);
 }
 
 const rowsOf = (result) => (Array.isArray(result?.[0]) ? result[0] : []);
@@ -127,10 +172,18 @@ function conversationOut(row) {
     lastPreview: row.last_preview || '',
     context: parse(row.context, {}),
     contextAt: row.context_at ? String(row.context_at) : null,
+    dashSentId: Number(row.dash_sent_id) || 0,
   };
 }
 
-const messageOut = (row) => ({ id: Number(row.id), sender: row.sender, author: row.author || '', body: row.body, at: String(row.created_at) });
+// `links` (a team reply's buttons) only when there are some, so other messages keep their shape.
+function messageOut(row) {
+  const links = row.links ? cleanLinks(parse(row.links, [])) : [];
+  return {
+    id: Number(row.id), sender: row.sender, author: row.author || '', body: row.body, at: String(row.created_at),
+    ...(links.length ? { links } : {}),
+  };
+}
 
 export async function findConversation(shop, deps) {
   const { db } = resolve(deps);
@@ -159,22 +212,22 @@ export async function listMessages(conversationId, { after = 0 } = {}, deps) {
   const from = Number(after) || 0;
   if (from > 0) {
     return rowsOf(await db.execute(
-      'SELECT id, sender, author, body, created_at FROM support_chat_messages WHERE conversation_id = ? AND id > ? ORDER BY id ASC LIMIT 200',
+      'SELECT id, sender, author, body, links, created_at FROM support_chat_messages WHERE conversation_id = ? AND id > ? ORDER BY id ASC LIMIT 200',
       [conversationId, from],
     )).map(messageOut);
   }
   return rowsOf(await db.execute(
-    'SELECT id, sender, author, body, created_at FROM support_chat_messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 150',
+    'SELECT id, sender, author, body, links, created_at FROM support_chat_messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 150',
     [conversationId],
   )).map(messageOut).reverse();
 }
 
-async function addMessage(conv, sender, body, author, deps) {
+async function addMessage(conv, sender, body, author, deps, links = []) {
   const { db, now } = resolve(deps);
   const at = sqlTime(now());
   const [res] = await db.execute(
-    'INSERT INTO support_chat_messages (conversation_id, sender, author, body, created_at) VALUES (?, ?, ?, ?, ?)',
-    [conv.id, sender, author || '', body, at],
+    'INSERT INTO support_chat_messages (conversation_id, sender, author, body, created_at, links) VALUES (?, ?, ?, ?, ?, ?)',
+    [conv.id, sender, author || '', body, at, links.length ? JSON.stringify(links) : null],
   );
   const fromMerchant = sender === 'merchant';
   await db.execute(
@@ -183,7 +236,7 @@ async function addMessage(conv, sender, body, author, deps) {
      WHERE id = ?`,
     [at, body.slice(0, 200), fromMerchant ? 1 : 0, fromMerchant ? 0 : 1, conv.id],
   );
-  return { id: Number(res?.insertId) || null, sender, author: author || '', body, at };
+  return { id: Number(res?.insertId) || null, sender, author: author || '', body, at, ...(links.length ? { links } : {}) };
 }
 
 async function setFlags(id, flags, deps) {
@@ -238,11 +291,8 @@ export async function merchantSend(shop, { body, context = null } = {}, deps) {
   }
   const message = await addMessage(conv, 'merchant', text, '', deps);
   const aiWillAnswer = settings.aiEnabled && !conv.aiPaused;
-  // The team has this chat: the message goes to its dashboard ticket too.
-  if (!aiWillAnswer) {
-    const { forward } = resolve(deps);
-    void forward(context && typeof context === 'object' ? { ...conv, context } : conv, text).catch(() => {});
-  }
+  // Every message goes to the dashboard ticket, whoever answers it.
+  sendToTicket(conv.id, deps);
   return { message, aiWillAnswer };
 }
 
@@ -258,8 +308,7 @@ export async function merchantAskTeam(shop, deps) {
   const conv = await ensureConversation(shop, deps);
   await setFlags(conv.id, { needsTeam: true, aiPaused: true, status: 'open' }, deps);
   const note = await addMessage(conv, 'system', teamOnline(settings, now()) ? settings.handoffMessage : settings.awayMessage, settings.teamName, deps);
-  // Only the first hand-over sends the transcript; after that each message is forwarded as it comes.
-  if (settings.aiEnabled && !conv.aiPaused) await sendToTeamInbox(conv, deps);
+  sendToTicket(conv.id, deps);
   return note;
 }
 
@@ -321,7 +370,7 @@ export async function aiAnswer(shop, deps) {
   const handOff = async () => {
     await setFlags(conv.id, { needsTeam: true, aiPaused: true }, deps);
     const note = await addMessage(conv, 'system', teamOnline(settings, now()) ? settings.handoffMessage : settings.awayMessage, settings.teamName, deps);
-    await sendToTeamInbox(conv, deps);
+    sendToTicket(conv.id, deps);
     return note;
   };
   if ((await aiAnswersToday(conv, deps)) >= settings.aiDailyLimit) return handOff();
@@ -337,7 +386,9 @@ export async function aiAnswer(shop, deps) {
   if (!fresh || fresh.aiPaused) return null;
   const text = cleanMessage(reply);
   if (!text || TEAM_MARK.test(text)) return handOff();
-  return addMessage(conv, 'ai', text, AI_AUTHOR, deps);
+  const answer = await addMessage(conv, 'ai', text, AI_AUTHOR, deps);
+  sendToTicket(conv.id, deps);
+  return answer;
 }
 
 /* ---------- team side (/internal/chat) ---------- */
@@ -365,13 +416,16 @@ export async function listConversations({ filter = 'waiting', q = '' } = {}, dep
   return { conversations: rows.map(conversationOut), waiting: Number(waiting?.n) || 0 };
 }
 
-/** A team reply: posted as `author`, the AI stops in this chat, read by the team. */
-export async function teamReply(id, { body, author }, deps) {
+/**
+ * A team reply: posted as `author`, the AI stops in this chat, read by the
+ * team. `links` = buttons under it ([{ label, url }], cleaned by cleanLinks).
+ */
+export async function teamReply(id, { body, author, links }, deps) {
   const conv = await getConversation(id, deps);
   if (!conv) throw Object.assign(new Error('Chat not found.'), { code: 'not_found' });
   const text = cleanMessage(body);
   if (!text) throw Object.assign(new Error('Write a reply first.'), { code: 'empty' });
-  const message = await addMessage(conv, 'team', text, String(author || 'BRIX team').trim().slice(0, 80) || 'BRIX team', deps);
+  const message = await addMessage(conv, 'team', text, String(author || 'BRIX team').trim().slice(0, 80) || 'BRIX team', deps, cleanLinks(links));
   await setFlags(conv.id, { aiPaused: true, needsTeam: false, unreadTeam: 0, status: 'open' }, deps);
   return message;
 }

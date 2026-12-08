@@ -75,3 +75,20 @@ url ="https://int.thebrix.io"
 prefix = "apps"
 subpath = "cart-app"
  
+# Every outside server the storefront code (theme app extension, app embeds,
+# app proxy pages) loads from or sends requests to. Shopify requires this
+# declaration from 2026-12-08. Leave out Shopify's own files and the app proxy.
+[network_access]
+allowed_sources = [
+  "https://int.thebrix.io",
+  "https://cartdrawer.fly.dev",
+  "https://fonts.googleapis.com",
+  "https://fonts.gstatic.com",
+  "https://cdn.jsdelivr.net",
+  "https://www.googletagmanager.com",
+  "https://connect.facebook.net",
+  "https://www.google-analytics.com",
+  "https://*.google-analytics.com",
+  "https://analytics.google.com",
+  "https://www.facebook.com"
+]

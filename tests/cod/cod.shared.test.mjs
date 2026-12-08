@@ -222,9 +222,9 @@ test('popup coupon options: valid unique codes, short text, at most 5', () => {
 });
 
 test('tracking IDs: only real GA4 / Meta Pixel IDs, merged on later saves', () => {
-  assert.deepEqual(sanitizeCodSettings({}).tracking, { ga4Id: '', metaPixelId: '', metaContentId: 'shopify', dataLayer: true });
+  assert.deepEqual(sanitizeCodSettings({}).tracking, { ga4Id: '', metaPixelId: '', metaContentId: 'shopify', dataLayer: true, partialCodPurchase: false });
   const s = sanitizeCodSettings({ tracking: { ga4Id: ' g-abc123xyz ', metaPixelId: '123456789012345', metaContentId: 'sku', dataLayer: false, apiSecret: 'leak' } });
-  assert.deepEqual(s.tracking, { ga4Id: 'G-ABC123XYZ', metaPixelId: '123456789012345', metaContentId: 'sku', dataLayer: false }, 'unknown keys dropped');
+  assert.deepEqual(s.tracking, { ga4Id: 'G-ABC123XYZ', metaPixelId: '123456789012345', metaContentId: 'sku', dataLayer: false, partialCodPurchase: false }, 'unknown keys dropped');
   const bad = sanitizeCodSettings({ tracking: { ga4Id: 'UA-1234-1', metaPixelId: '12ab', metaContentId: 'title' } });
   assert.equal(bad.tracking.ga4Id, '');
   assert.equal(bad.tracking.metaPixelId, '');
@@ -414,4 +414,14 @@ test('products with their own COD fee: only them = their fee, mixed = the higher
   assert.equal(codFeeOf(sanitizeCodSettings({ ...s, codFeeProducts: { fee: 0, products: ['7'] } }), 500, ['7']), 0, 'own fee 0 → free COD for them');
   assert.deepEqual(sanitizeCodSettings({}).codFeeProducts, { fee: 0, products: [] }, 'none by default');
   assert.deepEqual(sanitizeCodSettings({ codFee: 90 }, s).codFeeProducts, s.codFeeProducts, 'kept when not in the patch');
+});
+
+test('below the minimum: the merchant\'s words with {amount} and {remaining}, else the default', async () => {
+  const { belowMinMessage, sanitizeCodSettings } = await import('../../app/utils/cod.shared.js');
+  const f = (n) => `Rs ${n}`;
+  assert.equal(belowMinMessage(sanitizeCodSettings({ minOrder: 199 }), 32, f), 'Available on orders from Rs 199');
+  const own = sanitizeCodSettings({ minOrder: 199, belowMinText: '  Add {remaining} more   to reach {{amount}} ' });
+  assert.equal(belowMinMessage(own, 32, f), 'Add Rs 167 more to reach Rs 199');
+  assert.equal(sanitizeCodSettings({ belowMinText: 'x'.repeat(200) }).belowMinText.length, 80);
+  assert.equal(sanitizeCodSettings({ belowMinText: '' }, own).belowMinText, '', 'can be cleared');
 });

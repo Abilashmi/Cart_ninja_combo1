@@ -17,13 +17,15 @@ import {
 } from '@shopify/polaris-icons';
 import { authenticate } from '../shopify.server';
 import { getShopPlan } from '../services/plan-permissions.server';
+import { startOtpPurchase, confirmOtpPurchase, reconcileOtpPurchases } from '../services/otp-purchase.server';
+import { OTP_PACKS, OTP_USD_PER_CODE } from '../utils/otp-credits.shared';
 import { getFeatureState } from '../config/plans';
 import { getShopCurrency } from '../utils/currency.server';
 import { formatMoney } from '../utils/currency.shared';
 import { useScrollOpenSectionToTop } from '../utils/accordion-scroll';
 import {
   CodError, getCodSettings, getCodSettingsWithRuntime, saveCodSettings, syncCodRuntime, getCodSecrets, getCodSecretsStatus, saveCodSecrets, msg91Creds,
-  getCodShipping, saveCodShipping, loadUnlistedBlocked, getOtpWalletSummary, startOtpRecharge,
+  getCodShipping, saveCodShipping, loadUnlistedBlocked, getOtpWalletSummary,
 } from '../services/cod.server';
 import { quoteShipping, shippingErrors, shippingFromSimple } from '../utils/shipping.shared';
 import {
@@ -34,7 +36,7 @@ import {
 import { syncPrepaidDiscount, prepaidRuntime } from '../services/prepaid-discount-shopify.server';
 import { syncPartialCodPaymentRule } from '../services/partial-cod.server';
 import { sendCodTestEvents } from '../services/cod-tracking.server';
-import { smsProviderStatus, otpWalletOn, otpWalletRechargeOn, OTP_PRICE_PAISE } from '../services/cod-sms.server';
+import { smsProviderStatus, otpWalletOn, OTP_PRICE_PAISE } from '../services/cod-sms.server';
 import { listActiveDiscounts } from '../services/discounts.server';
 import { sanitizeCodSettings, DEFAULT_COD_SETTINGS, COD_PRODUCT_BUTTON_LIMITS, COD_FEE_LABEL_DEFAULT, COD_FEE_PERCENT_MAX, COD_PICK_MAX, codButtonLook, hasPriceTags, codCharges } from '../utils/cod.shared';
 import { partialCodSplit } from '../utils/partial-cod.shared.js';
@@ -68,9 +70,10 @@ export async function loader({ request }) {
   let prepaidStatus = null;
   let loadError = null;
   let sms = smsProviderStatus();
-  // OTP wallet (BRIX's SMS, 50 paise a message): the balance (history: /app/cod/otp-activity); null when this
-  // server doesn't use Digifyce or the store sends with its own MSG91 keys.
+  // OTP wallet (BRIX's SMS, 50 paise a code, prepaid; credits bought on Shopify, otp-purchase.server.js):
+  // the balance (history: /app/cod/otp-activity); null when the store sends with its own MSG91 keys or isn't on BRIX's SMS.
   let wallet = null;
+  let creditedCodes = 0;
   // Dynamic shipping: the saved config, else one that charges what the simple
   // settings charge (the starting point when a store switches).
   let shipping = null;
@@ -95,12 +98,20 @@ export async function loader({ request }) {
     secretsStatus = await getCodSecretsStatus(shop);
     const ownKeys = msg91Creds(await getCodSecrets(shop));
     if (otpWalletOn(shop) && !(ownKeys.authKey && ownKeys.templateId)) {
+      // Back from Shopify's payment page (charge_id), and any purchase still waiting: add the paid codes first.
+      const chargeId = new URL(request.url).searchParams.get('charge_id');
+      if (chargeId) {
+        creditedCodes += (await confirmOtpPurchase(admin, shop, chargeId).catch((error) => {
+          console.warn('[app.cod.customize] OTP purchase confirm failed:', String(error?.message || error).slice(0, 200));
+          return {};
+        })).credited || 0;
+      }
+      creditedCodes += await reconcileOtpPurchases(admin, shop);
       wallet = await getOtpWalletSummary(shop).catch((error) => {
         console.warn('[app.cod.customize] OTP wallet could not be loaded:', String(error?.message || error).slice(0, 200));
         return { error: true, balancePaise: 0, pricePaise: OTP_PRICE_PAISE, messagesLeft: 0 };
       });
-      // "Add money" only where switched on (otpWalletRechargeOn).
-      wallet = { ...wallet, rechargeOn: otpWalletRechargeOn(shop) };
+      if (creditedCodes) await syncCodRuntime(shop).catch(() => {});
     }
     sms = smsProviderStatus(ownKeys, wallet?.balancePaise ?? null, shop);
     couponOptions = (await listActiveDiscounts(admin).catch(() => []))
@@ -121,6 +132,7 @@ export async function loader({ request }) {
     currencyCode: currency.code,
     sms,
     wallet,
+    creditedCodes,
     couponOptions,
     secretsStatus,
     prepaidStatus,
@@ -130,15 +142,9 @@ export async function loader({ request }) {
   };
 }
 
-// What the merchant sees when Recharge can't open the payment page (codes from php_backend/otp_wallet.php).
-function rechargeError(error) {
-  const code = error instanceof CodError ? error.code : '';
-  if (code === 'digifyce_not_configured' || code === 'payment_unavailable') {
-    return 'Recharge isn\'t set up on the payment server yet, so the payment page could not be opened. Message the BRIX team in the chat.';
-  }
-  if (code === 'invalid_amount') return error.message || 'Enter a whole amount of at least ₹1.';
-  if (!(error instanceof CodError)) console.error('[app.cod.customize] recharge failed:', String(error?.message || error).slice(0, 300));
-  return 'The payment page could not be opened. Please try again in a minute.';
+// Shopify's payment page for OTP credits comes back here (embedded admin URL; Shopify adds charge_id).
+function otpReturnUrl(shop) {
+  return `https://admin.shopify.com/store/${shop.replace('.myshopify.com', '')}/apps/cart_app-1/app/cod/customize?section=sms`;
 }
 
 export async function action({ request }) {
@@ -150,17 +156,16 @@ export async function action({ request }) {
       const [settings, secrets] = await Promise.all([getCodSettings(session.shop), getCodSecrets(session.shop)]);
       return { success: true, intent: 'test_tracking', result: await sendCodTestEvents({ settings, secrets }) };
     }
-    if (body.intent === 'wallet_recharge') {
-      if (!otpWalletRechargeOn(session.shop)) return { success: false, intent: 'wallet_recharge', error: 'Adding money here is not open yet. Message the BRIX team in the chat.' };
-      // Any amount, paid by Razorpay on Digifyce's page; the wallet is credited when Digifyce confirms the payment.
-      const rupees = Math.round(Number(body.amount) || 0);
-      if (!Number.isInteger(rupees) || rupees < 1) return { success: false, intent: 'wallet_recharge', error: 'Enter a whole amount of at least ₹1.' };
+    if (body.intent === 'otp_buy') {
+      // Buy a pack of OTP credits: a one-time charge on the merchant's Shopify bill.
+      if (!otpWalletOn(session.shop)) return { success: false, intent: 'otp_buy', error: 'OTP SMS by BRIX is not available for this store yet. Message the BRIX team in the chat.' };
       try {
-        const { payUrl } = await startOtpRecharge(session.shop, rupees * 100);
-        return { success: true, intent: 'wallet_recharge', payUrl };
+        const result = await startOtpPurchase(admin, session.shop, body.codes, { returnUrl: otpReturnUrl(session.shop) });
+        if (result.error) return { success: false, intent: 'otp_buy', error: result.error };
+        return { success: true, intent: 'otp_buy', confirmationUrl: result.confirmationUrl };
       } catch (error) {
-        // Always answered as a recharge, so the page shows why (it used to fail silently).
-        return { success: false, intent: 'wallet_recharge', error: rechargeError(error) };
+        console.error('[app.cod.customize] OTP purchase failed:', String(error?.message || error).slice(0, 300));
+        return { success: false, intent: 'otp_buy', error: "Shopify's payment page could not be opened. Please try again in a minute." };
       }
     }
     if (body.secrets && typeof body.secrets === 'object') await saveCodSecrets(session.shop, body.secrets);
@@ -238,10 +243,11 @@ function PicksField({ value, onChange, error, help }) {
 }
 
 // Help under a COD button's text field: the price tags it can use.
-function priceTagHelp(text, priceIs) {
+function priceTagHelp(text, priceIs, prepaid = false) {
+  const more = prepaid ? ' {prepaid_price} = the price after the prepaid discount, {saving} = what it saves (a combo with an offer or its own discount gets none, so there it shows the price).' : '';
   return hasPriceTags(text)
-    ? `Prices fill in for each shopper. {price} = ${priceIs}, {cod_fee} = COD fee, {cod_price} = both, {partial_cod_amount} = what Partial COD takes now.`
-    : 'Add a price with {price}, {cod_fee}, {cod_price} or {partial_cod_amount}, e.g. "Buy it for {cod_price} COD" or "Pay {partial_cod_amount} now".';
+    ? `Prices fill in for each shopper. {price} = ${priceIs}, {cod_fee} = COD fee, {cod_price} = both, {partial_cod_amount} = what Partial COD takes now.${more}`
+    : `Add a price with {price}, {cod_fee}, {cod_price}${prepaid ? ', {prepaid_price}, {saving}' : ''} or {partial_cod_amount}, e.g. "Buy it for {cod_price} COD" or "Pay {partial_cod_amount} now".`;
 }
 
 function RadiusCard({ option, active, accent, onPick }) {
@@ -344,8 +350,10 @@ const GROUPS = [
     title: 'Charges & rules',
     items: [
       { id: 'fee', label: 'COD fee', icon: ReceiptIcon, preview: 'sheet', fields: ['codFee', 'codFeeLabel', 'codFeePercent', 'codFeePercentFrom', 'codFeeOwnAmount'], toggle: 'codFeeEnabled' },
+      // OTP SMS: shown only to stores on BRIX's SMS (prepaid OTP credits) or with their own MSG91 keys saved (smsShown).
       { id: 'sms', label: 'OTP SMS', icon: ChatIcon, preview: 'sheet', fields: ['msg91AuthKey', 'msg91TemplateId'] },
       { id: 'partial', label: 'Partial COD', icon: CashRupeeIcon, preview: 'sheet', fields: ['partialAmount', 'partialPercent', 'partialMinOrder', 'partialMaxOrder'], toggle: 'partialEnabled' },
+      { id: 'fullpay', label: 'Full payment online', icon: CashRupeeIcon, preview: 'sheet', fields: ['fullMinOrder', 'fullMaxOrder', 'fullPicks'], toggle: 'fullEnabled' },
       { id: 'eligibility', label: 'Eligibility', icon: FilterIcon, preview: 'drawer', fields: ['minOrder', 'maxOrder', 'unlistedPicks'] },
       { id: 'fraud', label: 'Fraud protection', icon: ShieldCheckMarkIcon, preview: 'sheet', fields: ['dailyLimitPerPhone', 'blockedPincodes'] },
     ],
@@ -423,19 +431,20 @@ export default function CodCustomizePage() {
   const navigate = useNavigate();
   const fetcher = useFetcher();
   const testFetcher = useFetcher();
-  const walletFetcher = useFetcher();
-  const [rechargeAmount, setRechargeAmount] = useState('');
-  // Open Digifyce's Razorpay page as soon as the link is ready (the banner's button is the fallback if the browser blocks it).
-  const openedPayUrl = useRef('');
+  const otpFetcher = useFetcher();
+  const [otpPackCodes, setOtpPackCodes] = useState(String(OTP_PACKS[0].codes));
+  // Shopify's payment page opens in the top window (the admin is an iframe).
+  const openedPayment = useRef('');
   useEffect(() => {
-    const url = walletFetcher.data?.intent === 'wallet_recharge' ? walletFetcher.data.payUrl : '';
-    if (url && openedPayUrl.current !== url) {
-      openedPayUrl.current = url;
-      // Go to Digifyce's Razorpay page (top window: the admin is an iframe). The banner's button is the fallback.
-      try { window.open(url, '_top'); } catch { /* the banner's button still works */ }
+    const url = otpFetcher.data?.intent === 'otp_buy' ? otpFetcher.data.confirmationUrl : '';
+    if (url && openedPayment.current !== url) {
+      openedPayment.current = url;
+      try { window.top.location.href = url; } catch { window.open(url, '_top'); }
     }
-  }, [walletFetcher.data]);
+  }, [otpFetcher.data]);
   const [searchParams] = useSearchParams();
+  // OTP SMS section: BRIX's SMS stores (OTP charges) and stores that saved their own MSG91 keys.
+  const smsShown = Boolean(data.wallet || (data.secretsStatus?.msg91AuthKey?.set && data.secretsStatus?.msg91TemplateId?.set));
   const [form, setForm] = useState(() => (data.settings ? toForm(data.settings) : null));
   const [saved, setSaved] = useState(() => (data.settings ? toForm(data.settings) : null));
   const [toast, setToast] = useState(null);
@@ -639,7 +648,7 @@ export default function CodCustomizePage() {
                 {!otpOn && (
                   <Text as="p" variant="bodySm" tone="subdued">
                     {form.requireOtp
-                      ? (data.sms.source === 'wallet' ? 'Phone verification is paused: your OTP wallet is empty (COD fee → OTP SMS).' : 'Phone verification starts once you add your MSG91 keys (COD fee → OTP SMS).')
+                      ? (data.sms.source === 'wallet' ? 'Phone verification is paused: your OTP credits are used up. Buy more in Charges & rules → OTP SMS.' : 'Phone verification starts once SMS is set up. Message the BRIX team in the chat.')
                       : 'Phone verification is off (Fraud protection).'}
                   </Text>
                 )}
@@ -870,7 +879,7 @@ export default function CodCustomizePage() {
               <Card>
                 <FormLayout>
                   <Text as="h3" variant="headingMd">COD button text</Text>
-                  <TextField label="Button text" value={form.comboText} onChange={set('comboText')} error={errors.comboText} maxLength={60} autoComplete="off" helpText={priceTagHelp(form.comboText, 'combo total')} />
+                  <TextField label="Button text" value={form.comboText} onChange={set('comboText')} error={errors.comboText} maxLength={60} autoComplete="off" helpText={priceTagHelp(form.comboText, 'combo total', true)} />
                 </FormLayout>
               </Card>
               {placeDesign(false)}
@@ -1056,6 +1065,50 @@ export default function CodCustomizePage() {
         </BlockStack>
       );
     }
+    if (id === 'fullpay') {
+      return (
+        <BlockStack gap="400">
+          <Text as="p" tone="subdued">
+            A choice on the COD popup&apos;s review step to pay the whole amount online. It opens your normal online checkout (Shopify, or Shiprocket where that&apos;s on), where your prepaid discount and shipping apply and there&apos;s no COD fee.
+          </Text>
+          <Card>
+            <FormLayout>
+              <Checkbox label="Offer “Pay full amount online”" checked={form.fullEnabled} onChange={set('fullEnabled')} />
+              {form.fullEnabled && (
+                <>
+                  <FormLayout.Group>
+                    <TextField label="Offer from order value" type="number" min={0} value={form.fullMinOrder} onChange={set('fullMinOrder')} placeholder="No minimum" prefix={data.currencyCode} error={errors.fullMinOrder} autoComplete="off" />
+                    <TextField label="Up to order value" type="number" min={0} value={form.fullMaxOrder} onChange={set('fullMaxOrder')} placeholder="No maximum" prefix={data.currencyCode} error={errors.fullMaxOrder} autoComplete="off" />
+                  </FormLayout.Group>
+                  <Text as="p" variant="bodySm" tone="subdued">The order value is the COD order&apos;s total, with its shipping and COD fee (as for Partial COD).</Text>
+                  <ChoiceList
+                    title="Which products"
+                    choices={[
+                      { label: 'All products', value: 'all' },
+                      { label: 'All except the ones I choose', value: 'except' },
+                      { label: 'Only the ones I choose', value: 'only' },
+                    ]}
+                    selected={[form.fullMode]}
+                    onChange={([v]) => set('fullMode')(v)}
+                  />
+                  {form.fullMode !== 'all' && (
+                    <PicksField value={form.fullPicks} onChange={set('fullPicks')} error={errors.fullPicks} help="One product the rule leaves out hides the choice for the whole cart." />
+                  )}
+                  <Checkbox
+                    label="Full payment only"
+                    checked={form.fullOnly}
+                    onChange={set('fullOnly')}
+                    helpText={form.fullOnly
+                      ? 'Where these rules match, shoppers can’t use Cash on Delivery or Part payment. Your COD buttons still show, so they learn this after entering their phone and address.'
+                      : 'Off: it’s offered next to Cash on Delivery (and Part payment).'}
+                  />
+                </>
+              )}
+            </FormLayout>
+          </Card>
+        </BlockStack>
+      );
+    }
     if (id === 'eligibility') {
       return (
         <BlockStack gap="400">
@@ -1108,6 +1161,21 @@ export default function CodCustomizePage() {
                 <TextField label="Minimum order" type="number" min={0} value={form.minOrder} onChange={set('minOrder')} placeholder="No minimum" prefix={data.currencyCode} error={errors.minOrder} autoComplete="off" />
                 <TextField label="Maximum order" type="number" min={0} value={form.maxOrder} onChange={set('maxOrder')} placeholder="No maximum" prefix={data.currencyCode} error={errors.maxOrder} autoComplete="off" />
               </FormLayout.Group>
+              <TextField
+                label="Message below the minimum"
+                value={form.belowMinText}
+                onChange={set('belowMinText')}
+                placeholder="Available on orders from {amount}"
+                maxLength={80}
+                autoComplete="off"
+                helpText="Shown on the greyed COD button. {amount} = the minimum, {remaining} = how much more to add, e.g. “Add {remaining} more to order”. Empty = “Available on orders from …” in the shopper’s language; your own words show as written."
+              />
+              <Checkbox
+                label="Show “Pay online” when the order is outside these amounts"
+                checked={form.rangePayOnline}
+                onChange={set('rangePayOnline')}
+                helpText={form.rangePayOnline ? 'The COD popup says why COD isn’t available and offers “Pay online”.' : 'Off: the COD popup shows only the reason and Close. Below the minimum, the cart drawer also hides its Checkout button, so shoppers can’t check out from it until they add more.'}
+              />
             </FormLayout>
           </Card>
         </BlockStack>
@@ -1122,8 +1190,8 @@ export default function CodCustomizePage() {
               <Checkbox
                 label="Verify phone with an SMS code (OTP)"
                 helpText={data.sms.source === 'wallet'
-                  ? (data.sms.configured ? 'Each code is one SMS sent by BRIX, paid from your OTP wallet (COD fee → OTP SMS).' : 'Your OTP wallet is empty, so no code is asked for. Recharge in COD fee → OTP SMS.')
-                  : (data.sms.configured ? 'Each code is one SMS from your MSG91 account (COD fee → OTP SMS).' : 'Starts once you add your MSG91 keys in COD fee → OTP SMS.')}
+                  ? (data.sms.configured ? 'Each code is one SMS sent by BRIX, paid from your OTP credits (Charges & rules → OTP SMS).' : 'Your OTP credits are used up, so no code is asked for. Buy more in Charges & rules → OTP SMS.')
+                  : (data.sms.configured ? 'Each code is one SMS from your MSG91 account.' : 'Starts once SMS is set up. Message the BRIX team in the chat.')}
                 checked={form.requireOtp}
                 onChange={set('requireOtp')}
               />
@@ -1294,84 +1362,93 @@ export default function CodCustomizePage() {
       const rupees = (paise) => `₹${((Number(paise) || 0) / 100).toFixed(2)}`;
       let status;
       if (own) status = <Banner tone="success">Connected: OTP codes are sent from your MSG91 account.</Banner>;
-      else if (wallet && wallet.balancePaise >= wallet.pricePaise) status = <Banner tone="success">OTP codes are sent by BRIX. {rupees(wallet.balancePaise)} left, enough for about {wallet.messagesLeft} codes.</Banner>;
-      else if (wallet) status = <Banner tone="warning">Your OTP wallet is empty, so shoppers are not asked for a code and phone numbers are not verified. Recharge below to turn OTP back on.</Banner>;
-      else if (data.sms.source === 'server') status = <Banner tone="info">OTP codes are sent from the BRIX server&apos;s MSG91 account. Add your own keys to send from yours.</Banner>;
-      else status = <Banner tone="warning">No SMS provider yet, so shoppers aren&apos;t asked for an OTP. Add both keys and save.</Banner>;
+      else if (wallet && wallet.balancePaise >= wallet.pricePaise) status = <Banner tone="success">OTP codes are sent by BRIX. About {Number(wallet.messagesLeft).toLocaleString('en-IN')} codes left.</Banner>;
+      else if (wallet) status = <Banner tone="warning">Your OTP credits are used up, so shoppers are not asked for a code and phone numbers are not verified. Buy credits below to turn OTP back on.</Banner>;
+      else if (data.sms.source === 'server') status = <Banner tone="info">OTP codes are sent from the BRIX server&apos;s MSG91 account.</Banner>;
+      else status = <Banner tone="warning">No SMS provider yet, so shoppers aren&apos;t asked for an OTP.</Banner>;
+      const packOptions = OTP_PACKS.map((p) => ({ label: `${p.codes.toLocaleString('en-IN')} codes · $${p.usd}`, value: String(p.codes) }));
       return (
         <BlockStack gap="400">
-          <Text as="p" tone="subdued">The SMS account that sends the 4-digit code shoppers enter to verify their phone (Fraud protection → Verify phone with an SMS code).</Text>
+          <Text as="p" tone="subdued">The SMS that sends the 4-digit code shoppers enter to verify their phone (Fraud protection → Verify phone with an SMS code).</Text>
+          <Card>
+            <InlineStack align="space-between" blockAlign="center" gap="400" wrap={false}>
+              <BlockStack gap="100">
+                <InlineStack gap="200" blockAlign="center">
+                  <Text as="h3" variant="headingMd">Phone verification (OTP)</Text>
+                  <Badge tone={form.requireOtp ? 'success' : undefined}>{form.requireOtp ? 'On' : 'Off'}</Badge>
+                </InlineStack>
+                <Text as="p" variant="bodySm" tone="subdued">
+                  {form.requireOtp ? 'Shoppers enter an SMS code before placing a COD order.' : 'Off: no code is asked and no SMS is sent, so no credits are used.'}
+                </Text>
+              </BlockStack>
+              <Button
+                role="switch"
+                ariaChecked={form.requireOtp ? 'true' : 'false'}
+                variant={form.requireOtp ? 'secondary' : 'primary'}
+                tone={form.requireOtp ? 'critical' : undefined}
+                onClick={() => set('requireOtp')(!form.requireOtp)}
+              >
+                {form.requireOtp ? 'Turn off' : 'Turn on'}
+              </Button>
+            </InlineStack>
+          </Card>
           {status}
+          {data.creditedCodes > 0 && (
+            <Banner tone="success">{Number(data.creditedCodes).toLocaleString('en-IN')} OTP codes added to your credits.</Banner>
+          )}
           {wallet && !own && (
             <Card>
               <BlockStack gap="300">
-                {/* Title left, balance right on one line (the sidebar is narrow, so the description goes under both). */}
                 <InlineStack align="space-between" blockAlign="start" gap="400" wrap={false}>
-                  <Text as="h3" variant="headingMd">OTP wallet</Text>
+                  <Text as="h3" variant="headingMd">OTP credits</Text>
                   <div style={{ textAlign: 'right' }}>
-                    <Text as="p" variant="headingLg">{rupees(wallet.balancePaise)}</Text>
-                    <Text as="p" variant="bodySm" tone="subdued">about {wallet.messagesLeft} codes</Text>
+                    <Text as="p" variant="headingLg">{Number(wallet.messagesLeft).toLocaleString('en-IN')} codes</Text>
+                    <Text as="p" variant="bodySm" tone="subdued">{rupees(wallet.balancePaise)} balance</Text>
                   </div>
                 </InlineStack>
-                <Text as="p" tone="subdued">Each code costs {rupees(wallet.pricePaise)}. Codes are sent only while there is money in the wallet.</Text>
-                {wallet.error && <Banner tone="critical">The wallet could not be loaded. Reload the page.</Banner>}
-                {/* Recharge (Razorpay on Digifyce) only where switched on; else the team adds codes. */}
-                {!wallet.rechargeOn && (
-                  <Text as="p" variant="bodySm" tone="subdued">Need more codes? Message the BRIX team in the chat (bottom right).</Text>
-                )}
-                {wallet.rechargeOn && (<>
+                <Text as="p" tone="subdued">Prepaid: each code BRIX sends uses one credit (${OTP_USD_PER_CODE}, about ₹0.50). Codes are sent only while you have credits left.</Text>
+                {wallet.error && <Banner tone="critical">Your credits could not be loaded. Reload the page.</Banner>}
                 <InlineStack gap="200" blockAlign="end" wrap={false}>
                   <div style={{ flex: 1 }}>
-                    <TextField
-                      label="Amount to add"
-                      type="number"
-                      prefix="₹"
-                      value={rechargeAmount}
-                      onChange={setRechargeAmount}
-                      min={1}
-                      autoComplete="off"
-                    />
+                    <Select label="Buy credits" options={packOptions} value={otpPackCodes} onChange={setOtpPackCodes} />
                   </div>
                   <Button
                     variant="primary"
-                    loading={walletFetcher.state !== 'idle'}
-                    disabled={!(Number.isInteger(Number(rechargeAmount)) && Number(rechargeAmount) >= 1)}
-                    onClick={() => walletFetcher.submit(JSON.stringify({ intent: 'wallet_recharge', amount: Number(rechargeAmount) }), { method: 'post', encType: 'application/json' })}
+                    loading={otpFetcher.state !== 'idle'}
+                    onClick={() => otpFetcher.submit(JSON.stringify({ intent: 'otp_buy', codes: Number(otpPackCodes) }), { method: 'post', encType: 'application/json' })}
                   >
-                    Recharge
+                    Buy
                   </Button>
                 </InlineStack>
-                {/* Under the row, not the field's helpText: the button then lines up with the amount box. */}
-                <Text as="p" variant="bodySm" tone="subdued">Any amount from ₹1. You pay on a secure Razorpay page (UPI, cards, net banking).</Text>
-                {walletFetcher.data?.intent === 'wallet_recharge' && walletFetcher.data.success === false && (
-                  <Banner tone="critical">{walletFetcher.data.error || 'The payment page could not be opened. Please try again.'}</Banner>
+                <Text as="p" variant="bodySm" tone="subdued">A one-time charge on your Shopify bill. You approve it on Shopify&apos;s page; the codes are added as soon as it&apos;s approved.</Text>
+                {otpFetcher.data?.intent === 'otp_buy' && otpFetcher.data.success === false && (
+                  <Banner tone="critical">{otpFetcher.data.error || 'Shopify’s payment page could not be opened. Please try again.'}</Banner>
                 )}
-                {walletFetcher.data?.intent === 'wallet_recharge' && walletFetcher.data.payUrl && (
-                  <Banner tone="info" title="Your payment page is ready">
-                    <BlockStack gap="200">
-                      <Text as="p">Pay on the Razorpay page, then come back here. The credits show in your wallet within a minute.</Text>
-                      <InlineStack gap="200">
-                        <Button url={walletFetcher.data.payUrl} target="_blank" external>Open payment page</Button>
-                        <Button onClick={() => navigate('.', { replace: true })}>I have paid, refresh balance</Button>
-                      </InlineStack>
-                    </BlockStack>
+                {otpFetcher.data?.intent === 'otp_buy' && otpFetcher.data.confirmationUrl && (
+                  <Banner tone="info">
+                    <InlineStack gap="200" blockAlign="center">
+                      <Text as="p">Opening Shopify’s payment page…</Text>
+                      <Button url={otpFetcher.data.confirmationUrl} target="_top">Open it</Button>
+                    </InlineStack>
                   </Banner>
                 )}
-                {searchParams.get('wallet') === 'back' && !walletFetcher.data && (
-                  <Banner tone="info" title="Welcome back">
-                    <Text as="p">If you paid, the balance above is already updated. If it is not, refresh in a minute.</Text>
-                  </Banner>
-                )}
-                </>)}
-                {/* The full history (every code sent, refund and recharge) has its own page. */}
                 <InlineStack>
                   <Button variant="plain" onClick={() => navigate('/app/cod/otp-activity')}>View OTP activity</Button>
                 </InlineStack>
               </BlockStack>
             </Card>
           )}
-          {/* MSG91 keys are shown only where BRIX's wallet isn't the SMS (no Digifyce on this server) or the store already saved its own keys (so they can be removed). */}
-          {(!wallet || own) && (<>
+          {/* Support: a demo call with the BRIX team (opens Calendly in a new tab). */}
+          <Card>
+            <BlockStack gap="200">
+              <Text as="p">For any support queries</Text>
+              <InlineStack>
+                <Button url="https://calendly.com/d/d3rx-t58-th3/brix-product-demo" target="_blank" external>Book a demo now</Button>
+              </InlineStack>
+            </BlockStack>
+          </Card>
+          {/* MSG91 keys: only for a store that already saved its own (so they can be changed or removed). */}
+          {own && (<>
           <Card>
             <FormLayout>
               <SecretField
@@ -1420,6 +1497,16 @@ export default function CodCustomizePage() {
               <TextField label="Pixel ID" value={form.metaPixelId} onChange={set('metaPixelId')} error={errors.metaPixelId} placeholder="123456789012345" autoComplete="off" inputMode="numeric" />
               <SecretField label="Conversions API access token" value={form.metaCapiToken} status={st.metaCapiToken} onChange={set('metaCapiToken')} error={errors.metaCapiToken} helpText="Recommended: sends purchases from the server." />
               <SecretField label="Test event code" value={form.metaTestCode} status={st.metaTestCode} onChange={set('metaTestCode')} error={errors.metaTestCode} placeholder="TEST12345" helpText="Only while testing. Remove it when you're done." />
+              {form.partialEnabled && (
+                <Checkbox
+                  label="Send Partial COD orders to Meta as Purchase"
+                  checked={form.partialCodPurchase}
+                  onChange={set('partialCodPurchase')}
+                  helpText={form.partialCodPurchase
+                    ? 'BRIX sends each Partial COD order as a Purchase with its full value. Only for stores where no other app (like Shopify\'s Facebook & Instagram app) sends Meta the Shopify checkout purchase, or Meta counts the order twice.'
+                    : 'Shopify checkout only sees the advance, so your Facebook & Instagram app tells Meta the order was worth the advance. BRIX adds the full value as the event "PartialCodOrder" (never a second Purchase). Tick this only if no other app sends Meta your Shopify checkout purchases.'}
+                />
+              )}
             </FormLayout>
           </Card>
           <Card>
@@ -1504,7 +1591,7 @@ export default function CodCustomizePage() {
             {GROUPS.map((g) => (
               <div key={g.title}>
                 <div className="bcz-group">{g.title}</div>
-                {g.items.filter((item) => !item.advanced || advanced).map((item) => {
+                {g.items.filter((item) => (!item.advanced || advanced) && (item.id !== 'sms' || smsShown)).map((item) => {
                   const isOpen = open === item.id;
                   const n = item.fields.filter((f) => errors[f]).length + (item.ship ? countShipErrors(shipErrs, item.ship) : 0);
                   const toggled = typeof item.toggle === 'function' ? item.toggle(form) : form[item.toggle];

@@ -978,6 +978,70 @@ const text = (page, sel) => page.textContent(sel).then((s) => (s || '').replace(
   await page.close();
 }
 
+// ── narrow theme column (Brix X Sevendc: 4 cards squeezed into ~680px on a
+// 1512px screen). Themes narrow the page in ways the old max-width walk
+// missed; the page must fill the screen and stay centred whatever they do. ──
+{
+  const ways = {
+    'fixed width': '.page-width--narrow{width:680px;margin:0 auto;overflow:hidden}',
+    'padding': '.page-width--narrow{padding:0 calc(50% - 340px);overflow:hidden}',
+    'flex basis': 'main section.section{display:flex;justify-content:center}.page-width--narrow{flex:0 0 680px}',
+    'off-centre column': '.page-width--narrow{width:680px;margin-left:120px}',
+  };
+  for (const [way, css] of Object.entries(ways)) {
+    const { page } = await openCombo({ ...baseConfig, layout: 'layout7', weight_pricing: QUANTITY }, wp(QUANTITY), { viewport: { width: 1512, height: 900 }, themeCss: css });
+    await page.waitForTimeout(250);
+    const m = await page.evaluate(() => {
+      const r = document.querySelector('.bxq').getBoundingClientRect();
+      const cards = [...document.querySelectorAll('.bxq-card')].map((c) => c.getBoundingClientRect());
+      return { w: r.width, left: r.left, right: window.innerWidth - r.right, scroll: document.documentElement.scrollWidth > document.documentElement.clientWidth, minCard: Math.min(...cards.map((c) => c.width)), tops: [...new Set(cards.slice(0, 4).map((c) => Math.round(c.top)))].length };
+    });
+    check(`narrow column (${way}): page fills the screen, centred, no sideways scroll`, m.w >= 1270 && Math.abs(m.left - m.right) <= 2 && !m.scroll, JSON.stringify(m));
+    check(`narrow column (${way}): cards not squeezed, first row level`, m.minCard >= 200 && m.tops === 1, JSON.stringify(m));
+    if (way === 'fixed width') await page.screenshot({ path: path.join(SHOTS, 'quickshop-narrow-theme.png') });
+    await page.close();
+  }
+  // Prestige-style rich text (Brix X Sevendc): '.prose :where(:not(meta, span) + *)'
+  // put 20px above every card after the first; TryFit's "Try On" sat on the +.
+  {
+    const css = '.rte :where(:not(meta, span) + *){margin-block-start:20px} .rte h3{text-transform:uppercase}';
+    const { page } = await openCombo({ ...baseConfig, layout: 'layout7', weight_pricing: QUANTITY }, wp(QUANTITY), { viewport: { width: 1512, height: 900 }, themeCss: css });
+    await page.evaluate(() => {
+      const m = document.querySelector('.bxq-media');
+      m.insertAdjacentHTML('beforeend', '<button class="tryfit-collection-icon" style="position:absolute;top:8px;right:8px;z-index:1;width:90px;height:28px">Try On</button>');
+    });
+    const m = await page.evaluate(() => {
+      const cards = [...document.querySelectorAll('.bxq-card')].slice(0, 4);
+      const add = document.querySelector('.bxq-media .bxq-add').getBoundingClientRect();
+      const t = document.querySelector('.tryfit-collection-icon').getBoundingClientRect();
+      return {
+        tops: new Set(cards.map((c) => Math.round(c.getBoundingClientRect().top))).size,
+        overlap: !(t.right <= add.left || t.left >= add.right || t.bottom <= add.top || t.top >= add.bottom),
+        name: getComputedStyle(document.querySelector('.bxq-name')).textTransform,
+        rte: document.querySelectorAll('.rte [data-brix-combo-root]').length,
+      };
+    });
+    check('rich-text theme: cards level, no theme spacing or heading style inside', m.tops === 1 && m.name === 'none' && m.rte === 0, JSON.stringify(m));
+    check('another app\'s picture badge (TryFit) moves off the +', !m.overlap, JSON.stringify(m));
+    await page.close();
+  }
+  // Phone: edge to edge (the page has its own padding), 2 columns.
+  const { page } = await openCombo({ ...baseConfig, layout: 'layout7', weight_pricing: QUANTITY }, wp(QUANTITY), { viewport: { width: 390, height: 800 }, themeCss: '.page-width--narrow{padding:0 20px}' });
+  await page.waitForTimeout(250);
+  const m = await page.evaluate(() => {
+    const r = document.querySelector('[data-brix-combo-root]').getBoundingClientRect();
+    const cols = new Set([...document.querySelectorAll('.bxq-card')].slice(0, 4).map((c) => Math.round(c.getBoundingClientRect().left))).size;
+    return { left: r.left, w: r.width, cols, scroll: document.documentElement.scrollWidth > document.documentElement.clientWidth };
+  });
+  check('narrow column (phone): edge to edge, 2 columns, no sideways scroll', m.left === 0 && m.w === 390 && m.cols === 2 && !m.scroll, JSON.stringify(m));
+  // A narrow window (900px) keeps 4 chosen columns only while cards stay ≥ 200px.
+  const p2 = await openCombo({ ...baseConfig, layout: 'layout7', weight_pricing: QUANTITY }, wp(QUANTITY), { viewport: { width: 900, height: 800 } });
+  const minCard = await p2.page.$$eval('.bxq-card', (els) => Math.min(...els.map((e) => e.getBoundingClientRect().width)));
+  check('narrow window: a column drops before cards go under 200px', minCard >= 200, String(minCard));
+  await p2.page.close();
+  await page.close();
+}
+
 await browser.close();
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} passed`);

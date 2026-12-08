@@ -2,11 +2,13 @@
  * Links the support chat to the Brix Partner Dashboard, where the team
  * answers every app's chats in one place.
  *
- * Out: once a chat is with the team (the merchant asked for a person, the
- * AI handed it over, or the AI is off), it becomes a dashboard ticket, with
- * the transcript so far, and every later merchant message is added to it.
+ * Out: every chat becomes a dashboard ticket, even while BRIX AI answers it:
+ * the first send carries the store details and the chat so far, then each
+ * new merchant message, AI answer and hand-over note is added
+ * (support-chat.server.js syncTicket).
  * In:  the dashboard's signed webhook (routes/api.brix-dashboard.jsx) puts
- * team replies back in the chat and closes / reopens it.
+ * team replies (with their link buttons) back in the chat and closes /
+ * reopens it.
  *
  *   BRIX_DASHBOARD_URL             default https://admin-partners.thebrix.io
  *   BRIX_DASHBOARD_KEY             an API key from dashboard Settings → API keys (unset = off)
@@ -23,6 +25,8 @@ const env = () => ({
   secret: process.env.BRIX_DASHBOARD_WEBHOOK_SECRET || '',
   app: process.env.BRIX_DASHBOARD_APP || 'Cart Ninja',
 });
+
+export const dashboardEnabled = () => Boolean(env().key);
 
 export const conversationRef = (chatId) => `${PREFIX}${chatId}`;
 
@@ -41,7 +45,8 @@ export function verifySignature(rawBody, header) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-const WHO = { merchant: 'Merchant', ai: 'BRIX AI', system: 'Note' };
+// System messages are the hand-over notes ("Talk to a person", or BRIX AI passing it on).
+const WHO = { merchant: 'Merchant', ai: 'BRIX AI', system: 'Handed to the team' };
 
 /** The chat so far, one block per message, for the ticket's first message. */
 export function transcript(messages) {
@@ -49,6 +54,38 @@ export function transcript(messages) {
     .map((m) => `${m.sender === 'team' ? (m.author || 'BRIX team') : (WHO[m.sender] || m.sender)}: ${m.body}`)
     .join('\n\n')
     .slice(0, 19000);
+}
+
+/** What the team needs about the store, from the chat's saved context (api.support-chat.jsx storeContext). */
+export function storeDetails(context, shop) {
+  const c = context || {};
+  const on = c.features && typeof c.features === 'object'
+    ? Object.entries(c.features).filter(([, v]) => v === true).map(([k]) => k) : null;
+  return [
+    'Store details',
+    `Store: ${c.name ? `${c.name} (${shop})` : shop}`,
+    c.owner ? `Owner: ${c.owner}` : null,
+    c.email ? `Email: ${c.email}` : null,
+    c.domain ? `Website: ${c.domain}` : null,
+    c.shopifyPlan ? `Shopify plan: ${c.shopifyPlan}` : null,
+    c.plan ? `BRIX plan: ${c.plan}` : null,
+    c.embed ? `App embed: ${c.embed}` : null,
+    c.page ? `Page open in BRIX: ${c.page}` : null,
+    c.locale ? `Language: ${c.locale}` : null,
+    on ? `Features on: ${on.length ? on.join(', ') : 'none'}` : null,
+  ].filter(Boolean).join('\n');
+}
+
+/**
+ * One ticket message for new chat messages. The first one = store details +
+ * the chat so far; later, a lone merchant message goes as it is, anything
+ * else as "Who: text" blocks. '' = nothing to send.
+ */
+export function ticketText(messages, { first = false, context = null, shop = '' } = {}) {
+  if (!messages.length) return '';
+  if (first) return `${storeDetails(context, shop)}\n\n${transcript(messages)}`.slice(0, 19000);
+  if (messages.length === 1 && messages[0].sender === 'merchant') return messages[0].body;
+  return transcript(messages);
 }
 
 /**
@@ -122,7 +159,8 @@ export async function handleDashboardWebhook(raw, signature, { deliveryId, deps 
     if (evt.event === 'ticket.replied') {
       const m = evt.data.message || {};
       if (!teamMessageFor(m)) { remember(id); return { status: 200, body: { ok: true, ignored: 'not_a_team_reply' } }; }
-      await teamReply(chatId, { body: m.body, author: m.author?.name || 'BRIX team' }, deps);
+      // buttons: [{ label, url }], 0-3; teamReply re-checks them (http/https only, 3 max, labels 40 chars).
+      await teamReply(chatId, { body: m.body, author: m.author?.name || 'BRIX team', links: m.buttons }, deps);
     } else if (evt.event === 'ticket.status_changed' && (evt.data.to === 'resolved' || evt.data.from === 'resolved')) {
       await teamUpdate(chatId, { status: evt.data.to === 'resolved' ? 'closed' : 'open', read: true }, deps);
     } else {

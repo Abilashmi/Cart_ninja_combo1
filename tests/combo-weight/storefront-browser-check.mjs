@@ -47,7 +47,7 @@ const check = (name, ok, detail = '') => { results.push({ name, ok }); console.l
 
 const browser = await chromium.launch();
 
-async function openCombo(config, { wp = weightPricing(), cartItems = [], shiprocket = false, cod = false, addStatus = 200, viewport = { width: 1280, height: 900 } } = {}) {
+async function openCombo(config, { wp = weightPricing(), cartItems = [], shiprocket = false, cod = false, prepaid = null, prepaidLeftOut, addStatus = 200, viewport = { width: 1280, height: 900 } } = {}) {
   const page = await browser.newPage({ viewport });
   const log = { add: [], update: [], navigations: [], shiprocket: [], cod: [] };
   page.on('pageerror', (e) => check('no page errors', false, e.message));
@@ -61,7 +61,9 @@ async function openCombo(config, { wp = weightPricing(), cartItems = [], shiproc
       if (url.pathname === '/pages/box') {
         const stubs = `
           ${shiprocket ? 'window.BrixCheckout = { checkoutItems: function (o) { window.__srCalled(o); }, checkoutCart: function () {} };' : ''}
-          ${cod ? `window.__cod = []; window.BrixCod = { isAvailable: function () { return Promise.resolve(true); }, open: function (o) { window.__cod.push(o); }, comboButton: function () { return Promise.resolve({ text: "Pay cash", icon: "", css: "background:#be185d;color:#ffffff;box-shadow:none;border:none;border-radius:4px;font-size:16px;font-weight:700;"${cod.placement ? `, placement: ${JSON.stringify(cod.placement)}` : ''}${cod.tags ? ', label: function (p) { return "Pay Rs " + (p + 40) + " cash"; }' : ''} }); } };` : ''}`;
+          ${prepaid && !cod ? 'window.BrixCod = { isAvailable: function () { return Promise.resolve(false); } };' : ''}
+          ${cod ? `window.__cod = []; window.BrixCod = { isAvailable: function () { return Promise.resolve(true); }, open: function (o) { window.__cod.push(o); }, comboButton: function () { return Promise.resolve({ text: "Pay cash", icon: "", css: "background:#be185d;color:#ffffff;box-shadow:none;border:none;border-radius:4px;font-size:16px;font-weight:700;"${cod.placement ? `, placement: ${JSON.stringify(cod.placement)}` : ''}${cod.tags ? ', label: function (p) { return "Pay Rs " + (p + 40) + " cash"; }' : ''}${cod.prepaidTags ? ', label: function (p, x) { return "COD " + p + " / online " + (x ? x.prepaid_price : "?") + " save " + (x && x.saving != null ? x.saving : "none"); }' : ''} }); } };` : ''}
+          ${prepaid ? `window.BrixCod.comboPrepaid = function () { return Promise.resolve({ showOnly: ${prepaid.showOnly === true}, excludedProducts: ${JSON.stringify(prepaid.excludedProducts || [])}, excludedCollections: ${JSON.stringify(prepaid.excludedCollections || [])}, saving: function (base) { return base >= ${prepaid.min || 0} ? Math.round(base * ${prepaid.percent || 10}) / 100 : 0; } }); };` : ''}`;
         return route.fulfill({ status: 200, contentType: 'text/html', body: `<!doctype html><html><head><meta name="viewport" content="width=device-width"><script>${stubs}</script></head><body><main><div data-brix-combo-root data-shop="demo.myshopify.com" data-template-id="7"></div></main><script src="${API}/combo-page.js"></script></body></html>` });
       }
       if (url.pathname === '/cart.js') return json({ items: cartItems });
@@ -81,7 +83,7 @@ async function openCombo(config, { wp = weightPricing(), cartItems = [], shiproc
     // Same header as the real route (combo-page[.]js.jsx loader).
     if (url.pathname === '/combo-page.js') return route.fulfill({ status: 200, contentType: 'application/javascript; charset=utf-8', body: SCRIPT });
     if (url.pathname === '/api/combo-page-data') {
-      return json({ success: true, data: { templateId: 7, templateName: 'Book Box', config, productsByHandle, collectionNameMap: { books: 'Books', comics: 'Comics' }, activeDiscounts: [], weightPricing: config.pricing_mode === 'weight' || config.layout === 'layout5' ? wp : null, shiprocketEnabled: shiprocket } });
+      return json({ success: true, data: { templateId: 7, templateName: 'Book Box', config, productsByHandle, collectionNameMap: { books: 'Books', comics: 'Comics' }, activeDiscounts: [], ...(prepaidLeftOut !== undefined ? { prepaidLeftOut } : {}), weightPricing: config.pricing_mode === 'weight' || config.layout === 'layout5' ? wp : null, shiprocketEnabled: shiprocket } });
     }
     if (url.pathname === '/api/bundle-analytics') return json({ success: true });
     return route.fulfill({ status: 404, body: '' });
@@ -322,6 +324,105 @@ const checkoutBtn = '[data-combo-action="checkout"]';
   await page.waitForTimeout(400);
   check('count combo still checks out through the /cart permalink', log.navigations.some((n) => n.startsWith('/cart/10:1,20:1')) && log.add.length === 0, JSON.stringify(log.navigations));
   await page.close();
+}
+
+// ── {prepaid_price} / {saving} in the combo's Checkout and COD texts ──
+{
+  const countConfig = { ...baseConfig, pricing_mode: 'count', weight_pricing: undefined, max_products: 3, preview_checkout_btn_text: 'Pay {prepaid_price} online, save {saving}' };
+  const tenPct = { percent: 10 };
+  const checkoutText = (page) => page.textContent(checkoutBtn);
+  {
+    const { page } = await openCombo(countConfig, { prepaid: tenPct, prepaidLeftOut: { collections: [], productIds: [] } });
+    check('prepaid: nothing picked = the tags drop out', (await checkoutText(page)).trim() === 'Pay online, save', await checkoutText(page));
+    await add(page, 1); await add(page, 2); // 110 + 120 = 230, 10% = 23
+    await page.waitForTimeout(150);
+    check('prepaid: classic combo Checkout shows the price after the prepaid discount', (await checkoutText(page)).includes('Pay ₹207.00 online, save ₹23.00'), await checkoutText(page));
+    await page.close();
+  }
+  {
+    const { page } = await openCombo({ ...countConfig, preview_checkout_btn_text: 'Checkout {price}' });
+    await add(page, 1);
+    check('prepaid: {price} works without any prepaid offer', (await checkoutText(page)).includes('Checkout ₹110.00'), await checkoutText(page));
+    await page.close();
+  }
+  {
+    const { page } = await openCombo(countConfig, { prepaid: { ...tenPct, excludedProducts: ['1'] }, prepaidLeftOut: { collections: [], productIds: [] } });
+    await add(page, 1); await add(page, 2); // Novel left out: 10% of 120 = 12
+    await page.waitForTimeout(150);
+    check('prepaid: a left-out product gets no discount', (await checkoutText(page)).includes('Pay ₹218.00 online, save ₹12.00'), await checkoutText(page));
+    await page.close();
+  }
+  {
+    const { page } = await openCombo(countConfig, { prepaid: { ...tenPct, excludedCollections: ['900'] }, prepaidLeftOut: { collections: ['900'], productIds: [P(2)] } });
+    await add(page, 1); await add(page, 2); // Atlas in a left-out collection: 10% of 110 = 11
+    await page.waitForTimeout(150);
+    check('prepaid: a product in a left-out collection gets no discount', (await checkoutText(page)).includes('Pay ₹219.00 online, save ₹11.00'), await checkoutText(page));
+    await page.close();
+  }
+  {
+    const { page } = await openCombo(countConfig, { prepaid: { ...tenPct, excludedCollections: ['900'] }, prepaidLeftOut: null });
+    await add(page, 1); await add(page, 2);
+    await page.waitForTimeout(150);
+    check('prepaid: left-out collections not known = no saving claimed', (await checkoutText(page)).trim() === 'Pay ₹230.00 online, save', await checkoutText(page));
+    await page.close();
+  }
+  {
+    const { page } = await openCombo(countConfig, { prepaid: { ...tenPct, min: 500 }, prepaidLeftOut: { collections: [], productIds: [] } });
+    await add(page, 1); await add(page, 2);
+    await page.waitForTimeout(150);
+    check('prepaid: below the minimum = no saving', (await checkoutText(page)).trim() === 'Pay ₹230.00 online, save', await checkoutText(page));
+    await page.close();
+  }
+  {
+    const { page } = await openCombo(countConfig, { shiprocket: true, prepaid: tenPct, prepaidLeftOut: { collections: [], productIds: [] } });
+    await add(page, 1); await add(page, 2);
+    await page.waitForTimeout(150);
+    check('prepaid: Shiprocket checkout (BRIX discount) = no saving', (await checkoutText(page)).trim() === 'Pay ₹230.00 online, save', await checkoutText(page));
+    await page.close();
+  }
+  {
+    const { page } = await openCombo(countConfig, { shiprocket: true, prepaid: { ...tenPct, showOnly: true }, prepaidLeftOut: { collections: [], productIds: [] } });
+    await add(page, 1); await add(page, 2);
+    await page.waitForTimeout(150);
+    check('prepaid: Shiprocket with a show-only offer still shows it', (await checkoutText(page)).includes('Pay ₹207.00 online, save ₹23.00'), await checkoutText(page));
+    await page.close();
+  }
+  {
+    // Weight box with a live offer: box lines never get the prepaid discount.
+    const { page } = await openCombo({ ...baseConfig, preview_checkout_btn_text: 'Pay {prepaid_price}' }, { prepaid: tenPct, prepaidLeftOut: { collections: [], productIds: [] } });
+    await add(page, 1); await inc(page, 1); await inc(page, 1); await add(page, 2); // 450 counted, 10% box = 405 + nothing else
+    await page.waitForTimeout(150);
+    const t = await checkoutText(page);
+    check('prepaid: a live box keeps the box price ({prepaid_price} = the box price)', /Pay ₹\d/.test(t) && (await page.evaluate(() => document.body.innerText)).includes('Final: ' + t.replace('Pay ', '')), t);
+    await page.close();
+  }
+  {
+    // Box with no live offer: the prepaid discount applies to its lines.
+    const { page } = await openCombo({ ...baseConfig, preview_checkout_btn_text: 'Pay {prepaid_price}', require_first_tier: false }, { wp: weightPricing({ enabled: false, reason: 'not_live' }), prepaid: tenPct, prepaidLeftOut: { collections: [], productIds: [] } });
+    await add(page, 2); await inc(page, 2); await inc(page, 2); // 360, 10% = 36
+    await page.waitForTimeout(150);
+    check('prepaid: a box with no live offer shows the prepaid price', (await checkoutText(page)).includes('Pay ₹324.00'), await checkoutText(page));
+    await page.close();
+  }
+  {
+    const { page } = await openCombo(countConfig, { cod: { prepaidTags: true }, prepaid: tenPct, prepaidLeftOut: { collections: [], productIds: [] } });
+    await page.waitForSelector('[data-combo-action="cod"]');
+    await add(page, 1); await add(page, 2);
+    await page.waitForTimeout(200);
+    const cod = await page.textContent('[data-combo-action="cod"]');
+    check('prepaid: the COD label gets {prepaid_price} / {saving}', cod.includes('COD 230 / online 207 save 23'), cod);
+    await page.close();
+  }
+  {
+    // Quick Shop box: Go to Cart text.
+    const qs = { layout: 'layout6', col_1: 'books', tab_count: 1, qs_btn_label: 'Pay {prepaid_price}', weight_pricing: weight };
+    const { page } = await openCombo(qs, { wp: weightPricing({ enabled: false, reason: 'not_live' }), prepaid: tenPct, prepaidLeftOut: { collections: [], productIds: [] } });
+    await page.click(`.bxq-card[data-product-id="${P(2)}"] [data-combo-action="qty-inc"]`);
+    await page.waitForTimeout(200);
+    const go = await page.textContent('.bxq-go');
+    check('prepaid: Quick Shop Go to Cart fills {prepaid_price}', go.includes('Pay ₹108'), go);
+    await page.close();
+  }
 }
 
 await browser.close();
