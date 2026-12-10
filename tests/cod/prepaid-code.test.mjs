@@ -199,3 +199,19 @@ test('show only ("Create the discount" off): no Shiprocket code for the prepaid 
   const showOnly = { productPayment: { ...SETTINGS.productPayment, prepaid: { enabled: true, createDiscount: false, percent: 10 } } };
   assert.equal(prepaidOffer(showOnly, { prepaid: { verified: false, showOnly: true, percent: 10 } }, true), null);
 });
+
+test('a fixed offer: that amount + one paisa on the items, never more than their prices; the offer needs a real amount', async () => {
+  const VERIFIED_FIXED = { prepaid: { verified: true, type: 'fixed', amount: 150, percent: 0, minSubtotal: 0, maxDiscount: 40 } };
+  const fixedSettings = { ...SETTINGS, productPayment: { ...SETTINGS.productPayment, prepaid: { ...SETTINGS.productPayment.prepaid, type: 'fixed', amount: 150 } } };
+  assert.deepEqual(prepaidOffer(fixedSettings, VERIFIED_FIXED, true), { type: 'fixed', amount: 150, percent: 0, minSubtotal: 0, maxDiscount: 0, excludedCollections: [], excludedProducts: [] });
+  assert.equal(prepaidOffer(fixedSettings, { prepaid: { verified: true, type: 'fixed', amount: 0 } }, true), null, 'no amount');
+  assert.equal(prepaidOffer(fixedSettings, { prepaid: { verified: true, type: 'fixed', percent: 10 } }, true), null, 'a percentage in a fixed runtime is not an amount');
+  const offer = prepaidOffer(fixedSettings, VERIFIED_FIXED, true);
+  const admin = fakeAdmin({ prices: { 41: '201.00' } });
+  const r = await createPrepaidCode(admin, { offer, items: [{ variantId: '41', quantity: 2 }], now: NOW, random: fixedRandom });
+  assert.equal(r.amount, '150.01');
+  assert.equal(r.percent, null);
+  const small = await createPrepaidCode(fakeAdmin({ prices: { 41: '99.50' } }), { offer, items: [{ variantId: '41', quantity: 1 }], now: NOW, random: fixedRandom });
+  assert.equal(small.amount, '99.51', 'never more than the order, + one paisa');
+  assert.deepEqual(await createPrepaidCode(fakeAdmin(), { offer: { ...offer, minSubtotal: 999 }, items: [{ variantId: '41', quantity: 1 }], now: NOW, random: fixedRandom }), { code: null }, 'the minimum still applies');
+});

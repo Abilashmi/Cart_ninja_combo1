@@ -4427,9 +4427,33 @@
       const cartDiscounts = (cart.cart_level_discount_applications || [])
         .filter((d) => Number(d.total_allocated_amount) > 0)
         .map((d) => ({ title: d.title || bxT('storefront.drawer.discount', 'Discount'), amount: Number(d.total_allocated_amount) / 100 }));
+      // Discounts on the lines themselves (an automatic "Amount off products",
+      // Buy 3 get 10%, a Pack or box price): the line rows show them struck
+      // through, so the summary names them too and Subtotal is the price before
+      // them. Free reward gifts stay out (their row says FREE; subtotal keeps
+      // them at 0).
+      const lineOffRows = {};
+      let lineOff = 0;
+      (cart.items || []).forEach((it) => {
+        if (it.properties && it.properties._brixReward === 'true') return;
+        const off = (Number(it.original_line_price) || 0) - (Number(it.final_line_price) || 0);
+        if (!(off > 0)) return;
+        lineOff += off;
+        const named = Array.isArray(it.discounts) && it.discounts.length ? it.discounts : null;
+        if (named && named.reduce((sum, d) => sum + (Number(d.amount) || 0), 0) === off) {
+          named.forEach((d) => {
+            const title = d.title || bxT('storefront.drawer.discount', 'Discount');
+            lineOffRows[title] = (lineOffRows[title] || 0) + (Number(d.amount) || 0);
+          });
+        } else {
+          const title = bxT('storefront.drawer.discount', 'Discount');
+          lineOffRows[title] = (lineOffRows[title] || 0) + off;
+        }
+      });
+      const lineDiscounts = Object.keys(lineOffRows).map((title) => ({ title: title, amount: lineOffRows[title] / 100 }));
       const cartLevelOff = cartDiscounts.reduce((sum, d) => sum + d.amount, 0);
       const itemsSubtotal = Number(cart.items_subtotal_price);
-      const shownSubtotal = Number.isFinite(itemsSubtotal) && cartLevelOff > 0 ? itemsSubtotal / 100 : cartTotalNow;
+      const shownSubtotal = Number.isFinite(itemsSubtotal) && (cartLevelOff > 0 || lineOff > 0) ? (itemsSubtotal + lineOff) / 100 : cartTotalNow;
       const subtotal = cartTotalNow; // base for the drawer's own coupon estimate below
       let totalDiscount = 0;
 
@@ -4469,7 +4493,7 @@
   phone.foldSummary ? 'cc-fold-m' : '', desk.foldSummary ? 'cc-fold-d' : '',
   phone.showFooterNote ? '' : 'cc-no-note-m', desk.showFooterNote ? '' : 'cc-no-note-d',
 ].filter(Boolean).join(' ')}" style="--cc-m-pad:${phone.footerPadding}px;--cc-m-sum-row:${phone.summaryRowGap}px;--cc-m-sum-gap:${phone.summaryGap}px;--cc-d-sum-row:${desk.summaryRowGap}px;--cc-d-sum-gap:${desk.summaryGap}px;padding:${desk.footerPadding}px;background:#fff;border-top:1px solid #f1f5f9;box-shadow:0 -4px 6px -1px rgba(0,0,0,0.05);flex-shrink:0;">
-  ${renderSummaryHtml(shownSubtotal, totalDiscount, finalTotal, cartLevelOff > 0 ? cartDiscounts : [])}
+  ${renderSummaryHtml(shownSubtotal, totalDiscount, finalTotal, lineDiscounts.concat(cartLevelOff > 0 ? cartDiscounts : []))}
   ${continueCfg.enabled && continueCfg.placement === 'above' ? renderContinueShopping(continueCfg) : ''}
   <div id="cc-cod-slot"></div>
   <div id="cc-checkout-wrap">${(_ccCheckoutPrice = { cart: cart, total: finalTotal }, renderCheckoutButton(appliedCouponCodes))}</div>

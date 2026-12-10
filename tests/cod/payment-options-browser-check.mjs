@@ -339,6 +339,25 @@ s = await state(page);
 check('no verified prepaid: no "Save", no banner, Buy it now untouched', !/Save/.test(s.online.text) && !s.banner && s.nativeText === 'Buy it now', JSON.stringify({ t: s.online.text, b: s.banner, n: s.nativeText }));
 await page.close();
 
+/* ── 11a. fixed amount prepaid: ₹100 off the ₹1,100 product ───────────────── */
+config = { ...COD, productPayment: { ...PAYMENT, prepaid: { ...PREPAID, type: 'fixed', amount: 100, percent: 0 } } };
+page = await openPage();
+await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
+await settle(page);
+s = await state(page);
+check('fixed amount: "Save ₹100", ₹1,000 (was ₹1,100), savings ₹100', /Save ₹100/.test(s.online.text) && /1,000/.test(s.online.text) && /1,100/.test(s.online.text) && /save ₹100/.test(s.online.text) && !/%/.test(s.online.text), s.online.text);
+check('fixed amount: the stock banner text reads "₹100 off when you pay online"', s.banner && s.banner.includes('₹100 off when you pay online') && s.banner.includes('Pay online and save ₹100') && !/%/.test(s.banner), s.banner);
+check('fixed amount: Shopify Buy it now relabelled "Buy it now · Save ₹100"', s.nativeText === 'Buy it now · Save ₹100', s.nativeText);
+await page.close();
+// Below the minimum: the "orders above" text names the amount, no discount promised.
+config = { ...COD, productPayment: { ...PAYMENT, prepaid: { ...PREPAID, type: 'fixed', amount: 100, percent: 0, minSubtotal: 5000 } } };
+page = await openPage();
+await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
+await settle(page);
+s = await state(page);
+check('fixed amount below the minimum: no "Save", the banner says what is needed', !/Save/.test(s.online.text) && s.banner && /₹100 off on orders above/.test(s.banner), JSON.stringify({ t: s.online.text, b: s.banner }));
+await page.close();
+
 /* ── 11b. product in a collection left out of the prepaid discount ────────── */
 config = { ...COD, productPayment: { ...PAYMENT, prepaid: { ...PREPAID, excludedCollections: ['77'] } } };
 page = await openPage('?collections=5,77');

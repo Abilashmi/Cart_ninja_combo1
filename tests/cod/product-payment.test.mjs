@@ -303,7 +303,7 @@ test('Function: off, missing, or tampered config → nothing; never a shopper-ch
 
 /* ── Shopify sync (fake Admin API) ────────────────────────────────────────── */
 
-function fakeShopify({ existing = null, createErrors = [], status = 'ACTIVE', deleteErrors = [], activateErrors = [] } = {}) {
+function fakeShopify({ existing = null, createErrors = [], status = 'ACTIVE', deleteErrors = [], activateErrors = [], combines = null } = {}) {
   const calls = [];
   return {
     calls,
@@ -313,10 +313,11 @@ function fakeShopify({ existing = null, createErrors = [], status = 'ACTIVE', de
       let data;
       if (op === 'PrepaidShopId') data = { shop: { id: 'gid://shopify/Shop/1' } };
       else if (op === 'PrepaidConfig') data = { metafieldsSet: { metafields: [{ id: 'm1' }], userErrors: [] } };
-      else if (op === 'PrepaidDiscounts') data = { discountNodes: { nodes: existing ? [{ id: 'd1', discount: { __typename: 'DiscountAutomaticApp', title: PREPAID_DISCOUNT_TITLE, status: existing } }] : [] } };
+      else if (op === 'PrepaidDiscounts') data = { discountNodes: { nodes: existing ? [{ id: 'd1', discount: { __typename: 'DiscountAutomaticApp', title: PREPAID_DISCOUNT_TITLE, status: existing, ...(combines ? { combinesWith: combines } : {}) } }] : [] } };
       else if (op === 'PrepaidDiscountVars') data = { metafieldsSet: { metafields: [{ id: 'm2' }], userErrors: [] } };
       else if (op === 'PrepaidDiscountDelete') data = { discountAutomaticDelete: { deletedAutomaticDiscountId: deleteErrors.length ? null : variables.id, userErrors: deleteErrors } };
       else if (op === 'PrepaidDiscountActivate') data = { discountAutomaticActivate: { automaticDiscountNode: activateErrors.length ? null : { id: variables.id, automaticDiscount: { status: 'ACTIVE' } }, userErrors: activateErrors } };
+      else if (op === 'PrepaidDiscountCombine') data = { discountAutomaticAppUpdate: { automaticAppDiscount: { discountId: variables.id, status: 'ACTIVE' }, userErrors: [] } };
       else if (op === 'PrepaidDiscountCreate') data = { discountAutomaticAppCreate: { automaticAppDiscount: createErrors.length ? null : { discountId: 'd1', status }, userErrors: createErrors } };
       else throw new Error(`unhandled ${op}`);
       return new Response(JSON.stringify({ data }));
@@ -505,4 +506,129 @@ test('sync: switching prepaid off deletes BRIX\'s discount from Shopify, before 
   const on = await syncPrepaidDiscount(back, settingsWith({}), { currencyCode: 'INR', planLive: true });
   assert.equal(on.state, 'active');
   assert.ok(back.calls.some((c) => c.op === 'PrepaidDiscountCreate'));
+});
+
+// "Combine with other discounts": off by default (Shopify keeps the better of
+// BRIX's and the store's order discount), on = BRIX's discount may stack.
+test('stack with other discounts: off by default, creates / updates the Shopify discount\'s combinesWith', async () => {
+  assert.equal(settingsWith({}).productPayment.prepaid.stackWithDiscounts, false, 'default: nothing changes for live stores');
+  assert.equal(settingsWith({ prepaid: { enabled: true, percent: 10, stackWithDiscounts: true } }).productPayment.prepaid.stackWithDiscounts, true);
+
+  const plain = fakeShopify();
+  await syncPrepaidDiscount(plain, settingsWith({}), { currencyCode: 'INR', planLive: true });
+  assert.deepEqual(plain.calls.find((c) => c.op === 'PrepaidDiscountCreate').variables.discount.combinesWith, { productDiscounts: true, orderDiscounts: false, shippingDiscounts: true });
+
+  const stacked = fakeShopify();
+  const on = { prepaid: { enabled: true, percent: 10, stackWithDiscounts: true } };
+  const made = await syncPrepaidDiscount(stacked, settingsWith(on), { currencyCode: 'INR', planLive: true });
+  assert.deepEqual(stacked.calls.find((c) => c.op === 'PrepaidDiscountCreate').variables.discount.combinesWith, { productDiscounts: true, orderDiscounts: true, shippingDiscounts: true });
+  assert.match(made.message, /combine with your other discounts/);
+
+  // An existing discount (created before the switch) is updated, once.
+  const old = fakeShopify({ existing: 'ACTIVE', combines: { productDiscounts: true, orderDiscounts: false, shippingDiscounts: true } });
+  await syncPrepaidDiscount(old, settingsWith(on), { currencyCode: 'INR', planLive: true });
+  const update = old.calls.find((c) => c.op === 'PrepaidDiscountCombine');
+  assert.equal(update.variables.id, 'd1');
+  assert.deepEqual(update.variables.discount, { combinesWith: { productDiscounts: true, orderDiscounts: true, shippingDiscounts: true } });
+  const same = fakeShopify({ existing: 'ACTIVE', combines: { productDiscounts: true, orderDiscounts: true, shippingDiscounts: true } });
+  await syncPrepaidDiscount(same, settingsWith(on), { currencyCode: 'INR', planLive: true });
+  assert.equal(same.calls.some((c) => c.op === 'PrepaidDiscountCombine'), false, 'already matching: no update');
+  const unchanged = fakeShopify({ existing: 'ACTIVE' });
+  await syncPrepaidDiscount(unchanged, settingsWith({}), { currencyCode: 'INR', planLive: true });
+  assert.equal(unchanged.calls.some((c) => c.op === 'PrepaidDiscountCombine'), false, 'switch off on an old discount: untouched');
+  // Switched back off after being on: put back.
+  const back = fakeShopify({ existing: 'ACTIVE', combines: { productDiscounts: true, orderDiscounts: true, shippingDiscounts: true } });
+  await syncPrepaidDiscount(back, settingsWith({}), { currencyCode: 'INR', planLive: true });
+  assert.equal(back.calls.find((c) => c.op === 'PrepaidDiscountCombine').variables.discount.combinesWith.orderDiscounts, false);
+});
+
+/* ── fixed amount off ─────────────────────────────────────────────────────── */
+
+const fixedCfg = (patch = {}) => cfg({ type: 'fixed', amount: 100, percent: 0, ...patch });
+
+test('fixed: settings keep type + amount, percent stays the default, older configs stay percent', () => {
+  assert.equal(settingsWith({}).productPayment.prepaid.type, 'percent', 'default: nothing changes for live stores');
+  const f = sanitizeProductPayment({ prepaid: { enabled: true, type: 'fixed', amount: '150.5' } });
+  assert.deepEqual([f.prepaid.type, f.prepaid.amount], ['fixed', 150.5]);
+  assert.equal(sanitizeProductPayment({ prepaid: { type: 'weird' } }).prepaid.type, 'percent');
+  const base = sanitizeProductPayment({ prepaid: { type: 'fixed', amount: 80 } });
+  for (const bad of [0, -5, '', 'x', 2000000]) assert.equal(sanitizeProductPayment({ prepaid: { amount: bad } }, base).prepaid.amount, 80, `bad amount ${bad} keeps the saved one`);
+  // Fixed with no valid amount can't be live (needs a value like the percentage does).
+  assert.equal(prepaidDiscountLive(sanitizeProductPayment({ prepaid: { enabled: true, type: 'fixed', amount: 100 } }), true), true);
+});
+
+test('fixed: the Function takes exactly that amount off, never more than the paid lines', () => {
+  const out = order(run(fnInput([line('L1', 1100)], fixedCfg())));
+  assert.deepEqual(out.candidates[0].value, { fixedAmount: { amount: '100.00' } });
+  assert.deepEqual(out.candidates[0].targets, [{ orderSubtotal: { excludedCartLineIds: [] } }]);
+  assert.deepEqual(order(run(fnInput([line('L1', 60)], fixedCfg()))).candidates[0].value, { fixedAmount: { amount: '60.00' } }, 'order smaller than the amount: the order total');
+  assert.deepEqual(run(fnInput([line('L1', 1100, { currency: 'USD' })], fixedCfg())), { operations: [] }, 'another currency: no guessing');
+  assert.deepEqual(run(fnInput([line('L1', 1100)], fixedCfg({ currency: null }))), { operations: [] }, 'no shop currency known: nothing');
+  assert.deepEqual(run(fnInput([line('L1', 1100)], fixedCfg({ amount: 0 }))), { operations: [] });
+  assert.deepEqual(run(fnInput([line('L1', 1100)], fixedCfg({ amount: 'x' }))), { operations: [] });
+  assert.deepEqual(run(fnInput([line('L1', 1100)], fixedCfg({ minSubtotal: 2000 }))), { operations: [] }, 'minimum still applies');
+  assert.deepEqual(run(fnInput([line('L1', 1100, { cod: 'true' })], fixedCfg())), { operations: [] }, 'COD never gets it');
+  assert.deepEqual(run(fnInput([line('L1', 1100)], fixedCfg({ enabled: false }))), { operations: [] });
+  const mixed = order(run(fnInput([line('L1', 1000), line('G', 900, { reward: 'true' }), line('E', 500, { excluded: true })], fixedCfg({ amount: 5000 }))));
+  assert.deepEqual(mixed.candidates[0].value, { fixedAmount: { amount: '1000.00' } }, 'capped at the paid lines: gifts and excluded lines are not part of it');
+  assert.deepEqual(mixed.candidates[0].targets, [{ orderSubtotal: { excludedCartLineIds: ['G', 'E'] } }]);
+  assert.deepEqual(order(run(fnInput([line('L1', 1100)], fixedCfg({ maxDiscount: 30 })))).candidates[0].value, { fixedAmount: { amount: '100.00' } }, 'the percentage cap does not apply to a fixed amount');
+  // A percentage config is untouched by all this.
+  assert.deepEqual(order(run(fnInput([line('L1', 1100)], cfg()))).candidates[0].value, { percentage: { value: '10' } });
+});
+
+test('fixed: pricing (shared) — the amount, capped at the order, only in the shop currency', () => {
+  const prepaid = { type: 'fixed', amount: 100, percent: 0, minSubtotal: 0, maxDiscount: 0 };
+  const a = productPaymentPricing({ unitPrice: 500, quantity: 2, prepaid });
+  assert.deepEqual([a.qualifies, a.savings, a.online, a.percent, a.fixedAmount], [true, 100, 900, null, 100]);
+  const small = productPaymentPricing({ unitPrice: 60, prepaid });
+  assert.deepEqual([small.savings, small.online], [60, 0], 'never more than the order');
+  const other = productPaymentPricing({ unitPrice: 500, prepaid, currencyMatches: false });
+  assert.deepEqual([other.qualifies, other.savings], [false, 0], 'another currency: no saving promised');
+  const min = productPaymentPricing({ unitPrice: 500, prepaid: { ...prepaid, minSubtotal: 999 } });
+  assert.deepEqual([min.qualifies, min.minMissing], [false, true]);
+  assert.equal(productPaymentPricing({ unitPrice: 500, prepaid: { ...prepaid, maxDiscount: 30 } }).savings, 100, 'a cap is for percentages');
+  assert.equal(productPaymentPricing({ unitPrice: 500, prepaid: { type: 'fixed', amount: 0 } }).qualifies, false, 'no valid amount = no offer');
+  assert.equal(productPaymentPricing({ unitPrice: 500, prepaid: { percent: 10 } }).savings, 50, 'percentage as before');
+});
+
+test('fixed: texts and badge read as the amount; percentage texts unchanged', () => {
+  const rupees = (n) => `₹${n}`;
+  const pr = productPaymentPricing({ unitPrice: 500, prepaid: { type: 'fixed', amount: 100 } });
+  assert.equal(onlineButtonLabel('Buy it now', pr, { showBadge: true }, rupees), 'Buy it now · Save ₹100');
+  const vars = { percent: pr.percent, discount: '₹100', amount: '₹100', min: '₹999', price: '₹400' };
+  assert.equal(fillPaymentText('{percent}% off when you pay online', vars), '₹100 off when you pay online', 'the stock text still works');
+  assert.equal(fillPaymentText('Get {percent}% off on orders above {min}', vars), 'Get ₹100 off on orders above ₹999');
+  assert.equal(fillPaymentText('Save {discount} online', vars), 'Save ₹100 online');
+  assert.equal(fillPaymentText('{percent}% off', { percent: 10, amount: '₹50' }), '10% off');
+  assert.equal(fillPaymentText('Save {discount}', { percent: 10 }), 'Save 10%');
+});
+
+test('fixed: sync config carries type + amount only for a fixed offer, runtime passes them on', async () => {
+  const fixedSettings = settingsWith({ prepaid: { enabled: true, type: 'fixed', amount: 150, percent: 10, minSubtotal: 0, maxDiscount: 40 } });
+  const c = buildPrepaidConfig(fixedSettings, { currencyCode: 'INR', planLive: true });
+  assert.deepEqual(c, { version: 1, enabled: true, percent: 0, type: 'fixed', amount: 150, minSubtotal: 0, currency: 'INR', title: 'Prepaid discount' }, 'no percentage and no cap in a fixed config');
+  assert.equal('type' in buildPrepaidConfig(settingsWith({}), { currencyCode: 'INR', planLive: true }), false, 'percentage config is exactly what it was');
+  const admin = fakeShopify();
+  const result = await syncPrepaidDiscount(admin, fixedSettings, { currencyCode: 'INR', planLive: true });
+  assert.equal(result.state, 'active');
+  assert.match(result.message, /150 INR prepaid discount is active/);
+  const rt = prepaidRuntime(result, result.config);
+  assert.deepEqual([rt.verified, rt.type, rt.amount, rt.percent], [true, 'fixed', 150, 0]);
+  const so = await syncPrepaidDiscount(fakeShopify(), settingsWith({ prepaid: { enabled: true, type: 'fixed', amount: 150, createDiscount: false } }), { currencyCode: 'INR', planLive: true });
+  assert.equal(so.state, 'show_only');
+  const rts = prepaidRuntime(so, so.config);
+  assert.deepEqual([rts.showOnly, rts.type, rts.amount], [true, 'fixed', 150]);
+});
+
+test('fixed: admin form validates the amount (not the percentage) and round-trips it', () => {
+  const pf = paymentForm(sanitizeProductPayment({ prepaid: { enabled: true, type: 'fixed', amount: 120 } }));
+  assert.equal(pf.prepaid.amount, '120');
+  assert.deepEqual(paymentErrors(pf), {});
+  assert.ok(paymentErrors({ ...pf, prepaid: { ...pf.prepaid, amount: '0' } }).ppAmount);
+  assert.equal(paymentErrors({ ...pf, prepaid: { ...pf.prepaid, amount: '0' } }).ppPercent, undefined);
+  assert.equal(paymentSettings({ ...pf, prepaid: { ...pf.prepaid, amount: '99.5' } }).prepaid.amount, 99.5);
+  const pct = paymentForm(sanitizeProductPayment({ prepaid: { enabled: true, percent: 10 } }));
+  assert.deepEqual(paymentErrors(pct), {});
+  assert.ok(paymentErrors({ ...pct, prepaid: { ...pct.prepaid, percent: '99' } }).ppPercent);
 });
