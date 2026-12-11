@@ -266,12 +266,14 @@ await check('tiers: inline validation (quantity, duplicates, percentage, fixed) 
   await qty.nth(2).blur();
   await qty.nth(2).fill('7');
   await qty.nth(2).blur();
-  // add up to the limit of 6 tiers
-  for (let i = 0; i < 5; i += 1) { const add = page.getByRole('button', { name: 'Add tier' }); if (await add.isDisabled()) break; await add.click(); }
-  assert.equal(await page.getByRole('button', { name: 'Add tier' }).isDisabled(), true);
-  assert.equal(await page.getByLabel('Quantity').count(), 6);
-  await page.getByRole('button', { name: /Remove tier 6/ }).click();
-  assert.equal(await page.getByLabel('Quantity').count(), 5);
+  // no tier limit (it used to stop at 6): keep adding past it
+  const before = await page.getByLabel('Quantity').count();
+  for (let i = 0; i < 7; i += 1) await page.getByRole('button', { name: 'Add tier' }).click();
+  assert.equal(await page.getByRole('button', { name: 'Add tier' }).isDisabled(), false);
+  assert.equal(await page.getByLabel('Quantity').count(), before + 7);
+  assert.equal(await page.getByText(`${before + 7} tiers`, { exact: true }).count(), 1);
+  await page.getByRole('button', { name: new RegExp(`Remove tier ${before + 7}$`) }).click();
+  assert.equal(await page.getByLabel('Quantity').count(), before + 6);
   // 'none' discount disables the value field
   await page.getByLabel('Discount').nth(0).selectOption('none');
   assert.equal(await page.getByLabel('Value').nth(0).isDisabled(), true);

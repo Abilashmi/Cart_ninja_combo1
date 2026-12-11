@@ -3,7 +3,7 @@
 // a throwaway MariaDB (tests/cod/php-harness.mjs; never the shared database):
 //   rotating announcements  → cart_drawer_config → save_cart_drawer.php GET
 //   upsell colours          → upsell_widget_settings
-//   free gift variant/badge → progress_bar_tiers (kept when the AI rewrites tiers)
+//   free gift variant/badge, milestone icon picture → progress_bar_tiers (kept when the AI rewrites tiers)
 // Every table starts without the new columns, so the self-healing ALTERs run.
 // Run with: node --import ./tests/packs/register.mjs --test tests/cart-drawer/customization-php.test.mjs
 import test, { after } from 'node:test';
@@ -17,6 +17,7 @@ if (!harnessAvailable()) {
   const harness = await startHarness({ extraFiles: ['save_cart_drawer.php', 'cart_banner_image.php', 'db_proxy.php', 'shop_integrations.php'], portOffset: 20 });
   process.env.PHP_BASE_URL = harness.baseUrl;
   process.env.SHOPIFY_API_KEY = harness.secret;
+  process.env.BRIX_INTERNAL_SECRET = harness.secret; // Node → PHP calls use the internal secret (db_proxy.php)
   after(() => harness.stop());
 
   const { db } = harness;
@@ -126,5 +127,21 @@ if (!harnessAvailable()) {
     pb = await saveProgressBarSettings(SHOP, 'pro', { tiers: [{ min_value: 600, products: [P1], reward_variants: {}, reward_badge_label: '' }] });
     assert.deepEqual(pb.tiers[0].reward_variants, {});
     assert.equal(pb.tiers[0].reward_badge_label, null);
+  });
+
+  test('milestone icon picture: own column (self-healing), https only, kept when tiers are rewritten without it', async () => {
+    let pb = await saveProgressBarSettings(SHOP, 'pro', { tiers: [
+      { min_value: 500, description: 'A', icon_preset: 'percent', icon_image: ' https://cdn.shopify.com/s/files/icon.png?v=1 ' },
+      { min_value: 900, description: 'B', icon_image: 'javascript:alert(1)' },
+    ] });
+    assert.equal(pb.tiers[0].icon_preset, 'percent');
+    assert.equal(pb.tiers[0].icon_image, 'https://cdn.shopify.com/s/files/icon.png?v=1');
+    assert.equal(pb.tiers[1].icon_image, null, 'not an https link: not saved');
+    // The AI's tier tools send whole tiers without it.
+    pb = await saveProgressBarSettings(SHOP, 'pro', { tiers: [{ min_value: 600, description: 'A' }, { min_value: 900, description: 'B' }] });
+    assert.equal(pb.tiers[0].icon_image, 'https://cdn.shopify.com/s/files/icon.png?v=1');
+    // The editor clearing it does clear it.
+    pb = await saveProgressBarSettings(SHOP, 'pro', { tiers: [{ min_value: 600, icon_image: '' }] });
+    assert.equal(pb.tiers[0].icon_image, null);
   });
 }

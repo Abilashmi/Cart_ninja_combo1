@@ -22,6 +22,7 @@ import {
   Icon,
   Text,
   Tooltip,
+  Banner,
 } from '@shopify/polaris';
 import {
   EditIcon,
@@ -59,6 +60,8 @@ import { PLANS, getMinPlanForFeature } from '../config/plans';
 import { QUICK_SHOP_LAYOUT, WEIGHT_BOX_LAYOUT, QUANTITY_BOX_LAYOUT, usesQuickShop, measureOf, boxMessage, computeBox, decimalsFor, defaultWeightPricing, fillMessage, formatItems, formatWeight, isWeightCombo, normalizeWeightPricing, toGrams, toMinor } from '../utils/combo-weight.shared.js';
 import { comboAlign } from '../utils/combo-align.shared.js';
 import AppSaveBar from '../components/shared/AppSaveBar';
+import useLocalDraft, { localDraftKey } from '../components/shared/useLocalDraft';
+import { COMBO_DRAFT_PREFIX } from '../components/bundles/useComboDrafts';
 
 // Small inline SVG icons in place of plain-text Unicode glyphs (✓ ✕ ‹ › ← →)
 // — 1em/currentColor so each inherits the calling element's own font-size/
@@ -684,21 +687,18 @@ export const loader = async ({ request }) => {
   // that's only reachable if they navigate to this URL directly, so this
   // mirrors the same checkComboPlanGate the save API enforces (see
   // api.bundle-templates.jsx) before they sink time into the builder.
-  if (!templateId) {
-    const gateError = await checkComboPlanGate(shop);
-    if (gateError) {
-      throw redirect('/app/bundles?comboLimit=1');
-    }
-  }
+  // (Checked alongside the loads below, not before them; it redirects after.)
+  const gatePromise = templateId ? Promise.resolve(null) : checkComboPlanGate(shop);
+  // Box combos can offer Shiprocket checkout only where it's switched on (never throws).
+  const shiprocketPromise = isShiprocketEnabled(shop);
 
   // INITIAL LOAD MODE (Fast) — the PHP templates/discounts fetch, the SQLite
   // combo_templates read, and the three Admin GraphQL calls (collections,
   // products, discounts) are all independent of each other, so they run
   // concurrently instead of one after another. Each keeps its own try/catch
   // so a failure in one doesn't wipe out data already fetched by the others.
-  const [db, localData, initialCollections, initialProducts, activeDiscounts] = await Promise.all([
-    getDb(shop).catch(() => ({ templates: [], discounts: [] })),
-    (async () => {
+  const dbPromise = getDb(shop).catch(() => ({ templates: [], discounts: [] }));
+  const localPromise = (async () => {
       let localTemplate = null;
       let localTemplates = [];
       try {
@@ -717,6 +717,8 @@ export const loader = async ({ request }) => {
               config: (() => { try { return JSON.parse(found.customization_data || '{}'); } catch { return {}; } })(),
               template_type: found.template_type || 'grid',
               shop,
+              // Last save, so a browser draft from before it isn't offered.
+              updatedAt: (() => { const t = found.updated_at ? new Date(found.updated_at).getTime() : NaN; return Number.isFinite(t) ? t : null; })(),
             };
           }
         }
@@ -724,7 +726,32 @@ export const loader = async ({ request }) => {
         console.error('[Customize] SQLite read error:', e);
       }
       return { localTemplate, localTemplates };
-    })(),
+    })();
+  // The template being edited: the SQLite copy, else the PHP one.
+  const templatePromise = Promise.all([dbPromise, localPromise]).then(([db, { localTemplate }]) => {
+    const shopTemplates = (db.templates || []).filter((t) => t.shop === shop);
+    const initialTemplate = localTemplate || (templateId
+      ? shopTemplates.find((t) => String(t.id) === String(templateId)) || null
+      : null);
+    return { initialTemplate, shopTemplates };
+  });
+  // Weight-priced combo: is its box discount really live in Shopify checkout?
+  // Asked as soon as the template is known, while the Shopify loads below run
+  // (it used to wait for all of them first).
+  const weightPromise = templatePromise.then(async ({ initialTemplate }) => {
+    if (!initialTemplate?.id || !isWeightCombo(initialTemplate.config)) return null;
+    if (!initialTemplate.active) return { state: 'inactive', verified: false, message: 'This combo is turned off, so its box discount is not active.' };
+    const { value } = normalizeWeightPricing(initialTemplate.config.weight_pricing);
+    const status = await getComboWeightDiscountStatus(admin, [{ id: Number(initialTemplate.id), hash: value.hash }]);
+    return { state: status.state, verified: status.verified, message: status.message };
+  });
+  const [
+    gateError, { initialTemplate, shopTemplates }, weightStatus,
+    initialCollections, initialProducts, activeDiscounts, cod, shiprocketEnabled,
+  ] = await Promise.all([
+    gatePromise,
+    templatePromise,
+    weightPromise,
     (async () => {
       try {
         const colRes = await admin.graphql(
@@ -892,25 +919,14 @@ export const loader = async ({ request }) => {
         return [];
       }
     })(),
+    codPromise,
+    shiprocketPromise,
   ]);
-
-  const { localTemplate } = localData;
-  const shopTemplates = (db.templates || []).filter((t) => t.shop === shop);
-  const initialTemplate = localTemplate || (templateId
-    ? shopTemplates.find((t) => String(t.id) === String(templateId)) || null
-    : null);
+  if (gateError) {
+    throw redirect('/app/bundles?comboLimit=1');
+  }
 
   const layoutFiles = [];
-
-  // Weight-priced combo: is its box discount really live in Shopify checkout?
-  let weightStatus = null;
-  if (initialTemplate?.id && isWeightCombo(initialTemplate.config)) {
-    const { value } = normalizeWeightPricing(initialTemplate.config.weight_pricing);
-    const status = await getComboWeightDiscountStatus(admin, [{ id: Number(initialTemplate.id), hash: value.hash }]);
-    weightStatus = initialTemplate.active
-      ? { state: status.state, verified: status.verified, message: status.message }
-      : { state: 'inactive', verified: false, message: 'This combo is turned off, so its box discount is not active.' };
-  }
 
   return Response.json({
     initialTemplate,
@@ -920,10 +936,9 @@ export const loader = async ({ request }) => {
     existingTemplates: shopTemplates.map((t) => ({ id: t.id, title: t.title })),
     layoutFiles,
     activeDiscounts,
-    ...(await codPromise.then((c) => ({ codEnabled: c.enabled, codComboLook: c.look, codPlacement: c.placement, codFee: c.codFee }))),
+    codEnabled: cod.enabled, codComboLook: cod.look, codPlacement: cod.placement, codFee: cod.codFee,
     weightStatus,
-    // Box combos can offer Shiprocket checkout only where it's switched on.
-    shiprocketEnabled: await isShiprocketEnabled(shop),
+    shiprocketEnabled,
   });
 };
 
@@ -1627,7 +1642,7 @@ const LAYOUT_MAP = {
 
 // The three box templates share one design (the Quick Shop kit) and start
 // from its qs_* defaults (combo-quickshop.shared.js); each is priced by one
-// measure, with sample tiers the merchant edits under Advanced → Offer.
+// measure, with sample tiers the merchant edits under Layout → Offer.
 const BOX_MESSAGES = { locked: 'Add {{remaining}} more to unlock {{tier}}', unlocked: 'You unlocked {{tier}}' };
 
 // Value Box (layout6, was "Quick Shop"): priced by the box value.
@@ -1694,7 +1709,7 @@ function asValueBox(config) {
 }
 
 // What a new Weight Box starts with: the Quick Shop design, always priced by
-// weight, with sample weight tiers the merchant edits under Advanced → Offer.
+// weight, with sample weight tiers the merchant edits under Layout → Offer.
 // Its qs_* design settings start from the kit's defaults, like Quick Shop.
 const WEIGHT_BOX_PRESET = {
   layout: WEIGHT_BOX_LAYOUT,
@@ -1716,6 +1731,7 @@ const WEIGHT_BOX_PRESET = {
 };
 
 // Template catalogue shown in the picker screen
+
 const TEMPLATE_CATALOGUE = [
   {
     id: 'combo_quantity_box',
@@ -1797,6 +1813,9 @@ const TEMPLATE_CATALOGUE = [
   },
 ];
 
+// Picker card of a box layout (block name + title): names a new combo's draft and restores it.
+const catalogueFor = (layout) => TEMPLATE_CATALOGUE.find((t) => LAYOUT_MAP[t.id] === layout) || null;
+
 // Shopify's save bar Discard rebuilds the page from its loaded settings (reloaded by React Router after every save); reloading the admin iframe isn't safe.
 export default function Customize() {
   const [resetKey, setResetKey] = useState(0);
@@ -1868,6 +1887,9 @@ function CustomizeEditor({ onDiscard }) {
   const discountFetcher = useFetcher();
   const saveFetcher = useFetcher();
   const lastSaveActionRef = useRef('save');
+  // Browser draft (useLocalDraft below): the form each save sent, marked saved when it succeeds.
+  const draftApiRef = useRef(null);
+  const submittedFormRef = useRef(null);
 
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -1908,6 +1930,7 @@ function CustomizeEditor({ onDiscard }) {
     if (saveFetcher.data?.weightPricing) setWeightStatus(saveFetcher.data.weightPricing);
     if (saveFetcher.data?.success) {
       setSaveStatus('saved');
+      if (submittedFormRef.current) draftApiRef.current?.markSaved(submittedFormRef.current);
       setSavedWeightHash(pendingWeightHashRef.current);
       shopify.toast.show(
         saveFetcher.data.message || 'Template saved successfully!'
@@ -1951,7 +1974,7 @@ function CustomizeEditor({ onDiscard }) {
   const valueBoxMigrated = Boolean(initialTemplate?.config?.layout === QUICK_SHOP_LAYOUT
     && initialTemplate.config.weight_pricing && measureOf(initialTemplate.config.weight_pricing) !== 'value');
   useEffect(() => {
-    if (valueBoxMigrated) shopify.toast.show('This combo is now a Value Box, priced by how much the box costs. Check its tiers under Advanced → Offer, then save.', { duration: 10000 });
+    if (valueBoxMigrated) shopify.toast.show('This combo is now a Value Box, priced by how much the box costs. Check its tiers under Layout → Offer, then save.', { duration: 10000 });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1972,6 +1995,28 @@ function CustomizeEditor({ onDiscard }) {
     if (skipDirtyEffectRef.current) { skipDirtyEffectRef.current = false; return; }
     setSaveStatus((prev) => (prev === 'saved' ? 'unsaved' : prev));
   }, [config, saveTitle]);
+
+  // Unsaved work is kept in this browser as a draft, like the Pack builder:
+  // autosaved as the merchant edits (and when they leave the page), offered
+  // with Restore / Discard the next time they open this combo (a new combo:
+  // the next time they start one). Cleared once saved.
+  const [draftStart] = useState(() => ({ config, title: saveTitle }));
+  const draftForm = useMemo(() => ({ config, title: saveTitle }), [config, saveTitle]);
+  // "Continue editing" on the Bundles dashboard opens ?draft=restore: the draft
+  // it listed is restored at once (and never dropped as older than the saved
+  // template: the dashboard reads another copy of the templates, whose times
+  // may not match the builder's).
+  const [restoreOnOpen] = useState(() => searchParams.get('draft') === 'restore');
+  const draft = useLocalDraft(
+    localDraftKey(COMBO_DRAFT_PREFIX, shop, initialTemplate?.id),
+    draftForm,
+    draftStart,
+    restoreOnOpen ? null : (initialTemplate?.updatedAt || null),
+    { warnOnLeave: false },
+  );
+  draftApiRef.current = draft;
+  // Layout the draft was last re-based on ('saved' = an existing template's saved state).
+  const draftRebasedRef = useRef(initialTemplate ? 'saved' : null);
   const slugifyTitle = (title) =>
     (title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
@@ -2011,6 +2056,9 @@ function CustomizeEditor({ onDiscard }) {
           ...(initialTemplate.config || {}),
         }));
         setSaveTitle(initialTemplate.title || 'Untitled Template');
+        // Another saved template opened in place: its saved state is the draft's starting point.
+        draftRebasedRef.current = 'saved';
+        draftApiRef.current?.rebase({ config: { ...DEFAULT_COMBO_CONFIG, ...(initialTemplate.config || {}) }, title: initialTemplate.title || 'Untitled Template' });
         setIsActive(initialTemplate.active || false);
         setPickedLayout(initialTemplate.config?.layout || 'layout1');
         // Re-seed the publish-target state from the newly-loaded template
@@ -2034,6 +2082,8 @@ function CustomizeEditor({ onDiscard }) {
         setInitTemplateId(undefined);
         setConfig(DEFAULT_COMBO_CONFIG);
         setSaveTitle('Untitled Template');
+        draftRebasedRef.current = null;
+        draftApiRef.current?.rebase({ config: DEFAULT_COMBO_CONFIG, title: 'Untitled Template' });
         setIsActive(false);
         setPickedLayout(null);
         setPublishType('new');
@@ -2470,6 +2520,57 @@ function CustomizeEditor({ onDiscard }) {
     [navigate, searchParams]
   );
 
+  // A new combo's starting point is the picked template's preset: only the
+  // merchant's own edits after that make a draft (picking alone doesn't).
+  useEffect(() => {
+    if (initialTemplate || !pickedLayout || config.layout !== pickedLayout) return;
+    if (draftRebasedRef.current === pickedLayout) return;
+    draftRebasedRef.current = pickedLayout;
+    draft.rebase({ config, title: saveTitle });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pickedLayout, config.layout]);
+
+  // Restore the draft found on open: a new combo's draft also picks its template.
+  const restoreDraft = () => {
+    const stored = draft.takeDraft();
+    if (!stored?.form?.config) return;
+    const next = { ...DEFAULT_COMBO_CONFIG, ...stored.form.config };
+    if (!initialTemplate) {
+      draftRebasedRef.current = next.layout; // restored work stays a draft until saved
+      const card = catalogueFor(next.layout);
+      if (card && pickedLayout !== next.layout) handlePickLayout(card.id);
+      else if (!pickedLayout) setPickedLayout(next.layout);
+    }
+    setConfig(next);
+    if (typeof stored.form.title === 'string') setSaveTitle(stored.form.title);
+    setFormKey((k) => k + 1);
+    shopify.toast.show('Draft restored. It stays in this browser until you save the template.');
+  };
+  const autoRestoreRef = useRef(restoreOnOpen);
+  useEffect(() => {
+    if (!autoRestoreRef.current || !draft.checked) return;
+    autoRestoreRef.current = false;
+    if (draft.pendingDraft) restoreDraft();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft.checked, draft.pendingDraft]);
+  const draftBanner = draft.pendingDraft ? (
+    <div style={{ margin: '0 0 12px' }}>
+      <Banner
+        tone="info"
+        title={initialTemplate ? 'Unsaved changes found' : 'Unsaved combo found'}
+        action={{ content: 'Restore draft', onAction: restoreDraft }}
+        secondaryAction={{ content: 'Discard draft', onAction: draft.discardDraft }}
+      >
+        <p>
+          {initialTemplate
+            ? 'You changed this combo in this browser'
+            : `You started a ${catalogueFor(draft.pendingDraft.form?.config?.layout)?.title || 'combo'}${draft.pendingDraft.form?.title && draft.pendingDraft.form.title !== 'Untitled Template' ? ` (“${draft.pendingDraft.form.title}”)` : ''} in this browser`}
+          {' '}on {new Date(draft.pendingDraft.savedAt).toLocaleString()} and left without saving. It isn&apos;t saved or live.
+        </p>
+      </Banner>
+    </div>
+  ) : null;
+
   // Real-time product fetching for multi-step bundles (all step-based layouts)
   useEffect(() => {
     const numSteps = Number(config.max_selections || 3);
@@ -2601,11 +2702,11 @@ function CustomizeEditor({ onDiscard }) {
     return Object.keys(prev).reduce((acc, k) => { acc[k] = k === key; return acc; }, {});
   }, []);
 
-  // The setup tour points at the Coupon section, which lives on the Advanced
-  // tab: open it first so there is something to point at.
+  // The setup tour points at the Offer section (the tiers), on the Layout tab
+  // under the collections: open it first so there is something to point at.
   const tourBeforeStep = useCallback((stepId) => {
     if (stepId === 'discount') {
-      setActiveCategory('advanced');
+      setActiveCategory('layout');
       setExpandedSections((prev) => onlyOpen(prev, 'discount'));
     }
   }, [onlyOpen]);
@@ -2616,7 +2717,7 @@ function CustomizeEditor({ onDiscard }) {
     general: 'layout', banner: 'layout', products: 'layout',
     content: 'style', productCard: 'style', previewBar: 'style',
     buttons: 'style', variants: 'style', collectionTabsStyles: 'style',
-    progressBar: 'advanced', discount: 'advanced', aiSettings: 'advanced', customCss: 'advanced',
+    discount: 'layout', progressBar: 'advanced', aiSettings: 'advanced', customCss: 'advanced',
     qsFilters: 'layout', qsCards: 'layout', qsProgress: 'style', qsBar: 'style', qsColors: 'style',
   };
 
@@ -2628,9 +2729,10 @@ function CustomizeEditor({ onDiscard }) {
       const content = document.querySelector('.cst-sidebar-content');
       if (content) content.scrollTop = 0;
       const cards = document.querySelectorAll('.cst-section-card');
+      // Each tab's section cards in page order (BuilderSidebar), so the opened one flashes.
       const orderMap = usesQuickShop(config.layout)
-        ? { layout: ['general', 'banner', 'qsFilters', 'qsCards'], style: ['content', 'qsProgress', 'qsBar', 'qsColors'], advanced: ['discount', 'customCss'] }
-        : { layout: ['general','banner','products','content'], style: ['content','productCard','collectionTabsStyles','previewBar','variants','buttons'], advanced: ['progressBar','discount','aiSettings','customCss'] };
+        ? { layout: ['general', 'discount', 'banner', 'qsProducts', 'qsFilters', 'qsCards'], style: ['content', 'loader', 'qsProgress', 'qsBar', 'qsColors'], advanced: ['customCss'] }
+        : { layout: [...(isClassicLayout(config.layout) ? ['design'] : []), 'general', 'discount', 'banner', 'products'], style: ['content','productCard','collectionTabsStyles','previewBar','variants','buttons'], advanced: ['progressBar','aiSettings','customCss'] };
       const idx = (orderMap[category] || []).indexOf(sectionKey);
       const target = cards[Math.max(0, idx)];
       if (target) {
@@ -2995,6 +3097,7 @@ function CustomizeEditor({ onDiscard }) {
 
     pendingWeightHashRef.current = isWeightCombo(config) ? normalizeWeightPricing(config.weight_pricing).value.hash : null;
     lastSaveActionRef.current = 'save';
+    submittedFormRef.current = { config, title: saveTitle };
     embedFetcher.load('/api/theme-embed-status');
     saveFetcher.submit(formData, {
       method: 'POST',
@@ -3028,6 +3131,7 @@ function CustomizeEditor({ onDiscard }) {
 
     pendingWeightHashRef.current = savedWeightHash;
     lastSaveActionRef.current = 'toggle';
+    submittedFormRef.current = { config, title: saveTitle };
     saveFetcher.submit(formData, {
       method: 'POST',
       action: '/api/bundle-templates',
@@ -3305,6 +3409,7 @@ function CustomizeEditor({ onDiscard }) {
           </div>
         </div>
 
+        {draftBanner}
         <div className="template-picker-grid" data-tour="combo-templates">
           {TEMPLATE_CATALOGUE.map((tpl) => (
             <div key={tpl.id} className="tpl-pick-card">
@@ -3383,7 +3488,7 @@ function CustomizeEditor({ onDiscard }) {
     if (isWeightCombo(config)) {
       const { errors: weightErrors } = normalizeWeightPricing(config.weight_pricing);
       if (weightErrors.length) {
-        setActiveCategory('advanced');
+        setActiveCategory('layout');
         setExpandedSections((prev) => ({ ...prev, discount: true }));
         shopify.toast.show(weightErrors[0].message, { isError: true });
         return;
@@ -3513,8 +3618,10 @@ function CustomizeEditor({ onDiscard }) {
         }
       >
         <div className="customize-top-gap"></div>
+        {draftBanner}
         <BuilderActionBar
           saveStatus={saveStatus}
+          draftNote={draft.dirty && draft.lastAutosave ? 'Draft kept in this browser' : ''}
           isActive={isActive}
           canUndo={canUndo}
           canRedo={canRedo}
@@ -3572,7 +3679,7 @@ function CustomizeEditor({ onDiscard }) {
           </Modal.Section>
         </Modal>
       {/* Shopify's save bar while an existing template has unsaved changes; Save opens the Save Template dialog. */}
-      <AppSaveBar id="combo-builder-save-bar" open={saveStatus === 'unsaved' && !saveModalOpen} onSave={handleSaveClick} onDiscard={() => { setSaveStatus('saved'); onDiscard(); }} />
+      <AppSaveBar id="combo-builder-save-bar" open={saveStatus === 'unsaved' && !saveModalOpen} onSave={handleSaveClick} onDiscard={() => { setSaveStatus('saved'); draft.dropChanges(); onDiscard(); }} />
       <CartDrawerEmbedModal
         open={embedModal.open}
         checked={embedModal.checked}

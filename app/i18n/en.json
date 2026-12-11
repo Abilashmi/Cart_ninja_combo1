@@ -707,6 +707,7 @@
   "storefront.pay.save_amount": "(save {amount})",
   "storefront.progress.all_unlocked": "All Rewards Unlocked!",
   "storefront.progress.away": "You're {amount} away from unlocking {reward}!",
+  "storefront.progress.items_away": "You're {count, plural, one {# item} other {# items}} away from unlocking {reward}!",
   "storefront.progress.next_reward": "your next reward",
   "storefront.progress.reached": "REACHED",
   "storefront.progress.unlocked": "Congratulations! You've unlocked {reward}!",

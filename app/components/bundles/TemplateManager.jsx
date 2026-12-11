@@ -10,6 +10,23 @@ import { Text, Popover, ActionList, Modal, BlockStack } from '@shopify/polaris';
 import { useAppBridge } from '@shopify/app-bridge-react';
 import { usePlan } from '../PlanContext';
 import { PLANS } from '../../config/plans';
+import useComboDrafts, { BOX_TEMPLATE_CARDS, comboDraftLink } from './useComboDrafts';
+
+// "Saved 5 min ago" / "Saved Dec 9, 3:40 PM" for a browser draft.
+function draftTime(ms) {
+  const mins = Math.round((Date.now() - ms) / 60000);
+  if (mins < 1) return 'Saved just now';
+  if (mins < 60) return `Saved ${mins} min ago`;
+  return `Saved ${new Date(ms).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
+}
+
+// A draft's name: the template's, or for a new combo "New Weight Box" (+ the title typed).
+function draftName(d) {
+  if (d.template) return d.template.title || 'Untitled template';
+  const box = BOX_TEMPLATE_CARDS[d.form?.config?.layout]?.name || 'combo';
+  const title = String(d.form?.title || '').trim();
+  return title && title !== 'Untitled Template' ? `${title} (new ${box})` : `New ${box}`;
+}
 
 export default function TemplateManager() {
   const fetcher = useFetcher();
@@ -73,6 +90,9 @@ export default function TemplateManager() {
 
   const [templates, setTemplates] = useState(initialTemplates || []);
   const deletedIds = useRef(new Set());
+  // Unsaved work kept in this browser by the builder (useLocalDraft).
+  const { drafts, discard: discardDraft } = useComboDrafts(shop, templates);
+  const draftIds = new Set(drafts.filter((d) => d.template).map((d) => String(d.id)));
   const previewFetcher = useFetcher();
   const previewHandledRef = useRef(null);
   const previewWindowRef = useRef(null);
@@ -455,6 +475,53 @@ export default function TemplateManager() {
         }
         .discount-active { color: #111827; }
         .discount-none { color: #111827; }
+        .tpl-stat-drafts { color: #B45309; }
+        .tpl-drafts {
+            background: #FFFBEB;
+            border: 1px solid #FDE68A;
+            border-radius: 12px;
+            padding: 16px 20px;
+        }
+        .tpl-drafts-head { margin: 0 0 4px; font-size: 15px; font-weight: 700; color: #111827; }
+        .tpl-drafts-sub { margin: 0 0 12px; font-size: 13px; color: #4B5563; }
+        .tpl-draft-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            background: #fff;
+            border: 1px solid #F3E8C7;
+            border-radius: 10px;
+            padding: 10px 14px;
+        }
+        .tpl-draft-row + .tpl-draft-row { margin-top: 8px; }
+        .tpl-draft-name { font-size: 13px; font-weight: 700; color: #111827; }
+        .tpl-draft-time { font-size: 12px; color: #6B7280; margin-top: 2px; }
+        .tpl-draft-actions { display: flex; gap: 8px; flex-shrink: 0; }
+        .tpl-draft-btn {
+            border-radius: 8px;
+            padding: 6px 12px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            border: 1px solid #D1D5DB;
+            background: #fff;
+            color: #111827;
+        }
+        .tpl-draft-btn--main { background: #111827; border-color: #111827; color: #fff; }
+        .tpl-draft-btn:hover { filter: brightness(0.95); }
+        .tpl-draft-tag {
+            font-size: 11px;
+            font-weight: 700;
+            color: #92400E;
+            background: #FEF3C7;
+            border-radius: 999px;
+            padding: 2px 8px;
+            white-space: nowrap;
+        }
+        @media (max-width: 600px) {
+            .tpl-draft-row { flex-direction: column; align-items: flex-start; }
+        }
         .status-pill {
             display: inline-block;
             padding: 6px 16px;
@@ -730,6 +797,11 @@ export default function TemplateManager() {
               <span className="tpl-stat tpl-stat-total">{templates.length} total</span>
               <span className="tpl-stat tpl-stat-active">{templates.filter((t) => t.active).length} active</span>
               <span className="tpl-stat tpl-stat-inactive">{templates.filter((t) => !t.active).length} inactive</span>
+              {isClient && drafts.length > 0 && (
+                <span className="tpl-stat tpl-stat-drafts" data-testid="tpl-stat-drafts">
+                  {drafts.length} unsaved {drafts.length === 1 ? 'draft' : 'drafts'}
+                </span>
+              )}
             </div>
           </div>
           <div className="header-controls">
@@ -785,6 +857,32 @@ export default function TemplateManager() {
         </div>
         </div>
 
+        {/* Unsaved work the builder kept in this browser */}
+        {isClient && drafts.length > 0 && (
+          <div className="tpl-drafts" data-testid="combo-drafts">
+            <p className="tpl-drafts-head">Unsaved drafts</p>
+            <p className="tpl-drafts-sub">
+              Changes you made in the builder but didn&apos;t save. They&apos;re kept in this browser only and aren&apos;t on your store until you save them.
+            </p>
+            {drafts.map((d) => (
+              <div className="tpl-draft-row" key={d.key} data-testid="combo-draft-row">
+                <div>
+                  <div className="tpl-draft-name">{draftName(d)}</div>
+                  <div className="tpl-draft-time">{draftTime(d.savedAt)}</div>
+                </div>
+                <div className="tpl-draft-actions">
+                  <button type="button" className="tpl-draft-btn" onClick={() => discardDraft(d.key)}>
+                    Discard
+                  </button>
+                  <button type="button" className="tpl-draft-btn tpl-draft-btn--main" onClick={() => navigate(comboDraftLink(d))}>
+                    Continue editing
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Template Library */}
         <div className="library-section">
           <div className="library-header">
@@ -825,6 +923,9 @@ export default function TemplateManager() {
                     <td>
                       <div className="template-name-wrap">
                         <span className="template-name-text">{t.title}</span>
+                        {isClient && draftIds.has(String(t.id)) && (
+                          <span className="tpl-draft-tag" title="Changes not saved yet: see Unsaved drafts above">Unsaved changes</span>
+                        )}
                       </div>
                     </td>
                     <td>

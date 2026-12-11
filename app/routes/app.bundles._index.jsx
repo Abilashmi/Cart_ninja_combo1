@@ -45,8 +45,15 @@ export const loader = async ({ request }) => {
           [shop]
         );
         return (Array.isArray(allRows) ? allRows : []).map(row => {
-          let config = {};
-          try { config = JSON.parse(row.customization_data || '{}'); } catch { /* keep {} */ }
+          let saved = {};
+          try { saved = JSON.parse(row.customization_data || '{}') || {}; } catch { /* keep {} */ }
+          // Only what the dashboard reads (design filter, discount column): every
+          // template's whole config went to the browser (227 KB for 16 templates).
+          const config = {
+            layout: saved.layout,
+            selected_discount_id: saved.selected_discount_id,
+            discountName: saved.discountName,
+          };
           return {
             id: row.id,
             title: row.name || 'Untitled',

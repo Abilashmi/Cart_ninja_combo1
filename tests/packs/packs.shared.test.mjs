@@ -77,7 +77,15 @@ test('validateTiers rejects invalid structures', () => {
   assert.match(bad([{ quantity: 2, discountType: 'fixed', discountValue: 500 }], { basePrice: 80 }), /larger than the Pack subtotal/);
   assert.match(bad([{ quantity: 2, discountType: 'bogus' }]), /valid discount type/);
   assert.match(bad([{ quantity: 2, badge: 'x'.repeat(30) }]), /24 characters/);
-  assert.match(bad(Array.from({ length: 7 }, (_, i) => ({ quantity: i + 1 }))), /at most 6/);
+});
+
+test('validateTiers: no limit on how many tiers a Pack has (it used to stop at 6)', () => {
+  const many = (n) => Array.from({ length: n }, (_, i) => ({ quantity: i + 1, discountType: 'percentage', discountValue: Math.min(90, i + 1) }));
+  assert.equal(validateTiers(many(7), { basePrice: 80 }).valid, true);
+  assert.equal(validateTiers(many(25), { basePrice: 80 }).valid, true);
+  assert.equal(validateTiers(many(100), { basePrice: 80 }).valid, true);
+  // Each tier's own quantity is still capped (100 items), so a normal Pack tops out there.
+  assert.match(validateTiers([{ quantity: 101 }]).errors.map((e) => e.message).join('|'), /cannot exceed 100/);
 });
 
 test('normalizeTiers sorts and coerces', () => {

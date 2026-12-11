@@ -95,7 +95,7 @@ export const GUIDE_CSS = `
 .brx-gs-pill-ic{width:22px;height:22px;border-radius:50%;border:1.5px solid rgba(255,255,255,.7);display:inline-flex;align-items:center;justify-content:center}
 .brx-gs-pill-ic .Polaris-Icon{width:13px;height:13px}
 .brx-gs-ring{position:fixed;z-index:10500;pointer-events:none;border-radius:12px;box-shadow:0 0 0 2px #fff,0 0 0 4px #111,0 0 0 9999px rgba(15,23,42,.34);transition:top .2s ease,left .2s ease,width .2s ease,height .2s ease}
-.brx-gs-tip{position:fixed;z-index:10550;width:300px;box-sizing:border-box;background:#fff;color:#303030;border-radius:12px;box-shadow:0 14px 36px rgba(15,23,42,.3);padding:14px;font-size:13px;line-height:1.45}
+.brx-gs-tip{position:fixed;z-index:10550;width:300px;box-sizing:border-box;max-height:calc(100vh - var(--brix-sidekick-space,80px) - 12px);overflow-y:auto;background:#fff;color:#303030;border-radius:12px;box-shadow:0 14px 36px rgba(15,23,42,.3);padding:14px;font-size:13px;line-height:1.45}
 .brx-gs-tip-k{display:flex;align-items:center;justify-content:space-between;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#616161}
 .brx-gs-tip-k .brx-gs-iconbtn{width:24px;height:24px;margin:-4px -6px -4px 0}
 .brx-gs-tip-t{font-size:14px;font-weight:650;color:#111;margin:4px 0 4px}

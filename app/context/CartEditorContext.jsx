@@ -188,6 +188,8 @@ function hydrateFromProgressBar(pb, base) {
     rewardVariants: (t.reward_variants && typeof t.reward_variants === 'object' && !Array.isArray(t.reward_variants)) ? t.reward_variants : {},
     rewardBadgeLabel: t.reward_badge_label ?? t.rewardBadgeLabel ?? '',
     rewardNote: t.reward_note ?? t.rewardNote ?? '',
+    // The milestone's own icon picture (https link, '' = the icon above).
+    iconImage: t.icon_image ?? t.iconImage ?? '',
   })) : base.body.progressBar.tiers;
 
   return {

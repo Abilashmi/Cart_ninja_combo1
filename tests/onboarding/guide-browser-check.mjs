@@ -139,7 +139,8 @@ const COD = {
   shop: 'demo.myshopify.com', settings: sanitizeCodSettings(codSettings), orders: [], stats: { count: 0, toCollect: 0, collected: 0, paidCount: 0, cancelledCount: 0, cancelRate: 0 },
   shipping: shippingFromSimple(codSettings), shippingStored: false, shippingLoadError: null, loadError: null, planState: 'enabled', currencyCode: 'INR',
   sms: { configured: true, source: 'server' }, hasOrderScope: true,
-  secretsStatus: { ga4ApiSecret: { set: false, last4: '' }, metaCapiToken: { set: false, last4: '' }, metaTestCode: { set: false, last4: '' } }, couponOptions: [],
+  // Own MSG91 keys saved: the OTP SMS section (a COD tour step) shows only then or on BRIX's OTP credits (smsShown).
+  secretsStatus: { ga4ApiSecret: { set: false, last4: '' }, metaCapiToken: { set: false, last4: '' }, metaTestCode: { set: false, last4: '' }, msg91AuthKey: { set: true, last4: '1234' }, msg91TemplateId: { set: true, last4: '5678' } }, couponOptions: [],
 };
 const CART = { coupons: [], allProducts: [], drawerEnabled: true, cartRecord: null, pbRecord: null, csRecord: null, upsellRecord: null, configRecord: { is_enabled: 1, banner_enabled: 0 } };
 // The Packs builder's product (picker + GET /api/packs), as tests/packs/admin-browser-check.mjs mocks it.
@@ -216,6 +217,14 @@ const ringCovers = (page, target) => page.evaluate((t) => {
   const b = el.getBoundingClientRect();
   return a.left <= b.left + 1 && a.top <= b.top + 1 && a.right >= b.right - 1 && a.bottom >= b.bottom - 1 && a.width - b.width < 20;
 }, target);
+// Shopify draws its "Work with Sidekick" bar over the bottom 64px of the app frame: the tooltip's
+// bottom stays above the --brix-sidekick-space strip (80px).
+const tipClearOfSidekick = (page) => page.evaluate(() => {
+  const tip = document.querySelector('[data-guide-tip]');
+  if (!tip) return { ok: false, why: 'no tooltip' };
+  const r = tip.getBoundingClientRect();
+  return { ok: r.top >= 0 && r.bottom <= innerHeight - 80 + 0.5, top: Math.round(r.top), bottom: Math.round(r.bottom), vh: innerHeight };
+});
 const path_ = (page) => page.evaluate(() => location.pathname);
 const settle = (page, ms = 800) => page.waitForTimeout(ms);
 const shot = (page, name) => page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
@@ -382,9 +391,36 @@ server.dash = {
   check('Cart Editor: clicking "Suggest upsell products" in the panel opens that section', await ringOn(page, 'cart-section-upsellProducts') && (await page.getAttribute('[data-tour="cart-section-upsellProducts-toggle"]', 'aria-expanded')) === 'true');
   await settle(page, 500);
   check('Cart Editor: the highlight covers the real Upsell section', await ringCovers(page, 'cart-section-upsellProducts'));
+  {
+    const clear = await tipClearOfSidekick(page);
+    check('Cart Editor: the tooltip stays above Shopify\'s Sidekick bar (bottom 80px)', clear.ok, JSON.stringify(clear));
+  }
   await shot(page, '06-cart-upsell-section');
   await page.click('[data-guide-next]');
   check('Next: Coupon slider', await ringOn(page, 'cart-section-couponSlider'));
+  // A short laptop frame: an open section reaches the bottom, the tooltip beside it still stops above the Sidekick bar.
+  for (const size of [{ width: 1280, height: 620 }, { width: 1180, height: 540 }]) {
+    await page.setViewportSize(size);
+    await settle(page, 900);
+    const clear = await tipClearOfSidekick(page);
+    check(`short frame ${size.width}x${size.height}: the tooltip stays above Shopify's Sidekick bar`, clear.ok, JSON.stringify(clear));
+    await shot(page, `06b-tip-sidekick-${size.width}x${size.height}`);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await settle(page, 600);
+  // A small laptop's app frame (1366x768 at 125% scaling, ~460px tall): the highlighted section
+  // starts low on the screen, and the tooltip beside it used to be pushed down to 12px from the
+  // bottom, onto Shopify's Sidekick bar.
+  {
+    await page.setViewportSize({ width: 1280, height: 460 });
+    await settle(page, 900);
+    const sectionTop = await page.evaluate(() => Math.round([...document.querySelectorAll('[data-tour="cart-section-couponSlider"]')].find((e) => e.getClientRects().length)?.getBoundingClientRect().top ?? -1));
+    const clear = await tipClearOfSidekick(page);
+    check('small laptop frame (460px tall): the tooltip beside a low section stops above Shopify\'s Sidekick bar', clear.ok, JSON.stringify({ sectionTop, ...clear }));
+    await shot(page, '06c-tip-sidekick-460');
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await settle(page, 600);
+  }
 
   /* 10. Cancel the tour: only the highlight stops, the steps stay */
   await page.click('[data-guide-tip-cancel]');

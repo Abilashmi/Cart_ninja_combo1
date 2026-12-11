@@ -432,16 +432,27 @@
   /* progress-layout:begin */
   // Where each milestone sits (percent of the track), targets ascending.
   // lo..hi = the track's usable span; gap = the least space between two.
-  function ccMilestonePositions(targets, lo, hi, gap) {
+  // opts (Cart Editor → Progress Bar, optional): even = spread evenly instead
+  // of by amount; fromFirst = the first milestone sits at the start of the bar
+  // (lo) and the bar measures from its amount (needs 2 or more milestones).
+  function ccMilestonePositions(targets, lo, hi, gap, opts) {
     var n = targets.length;
     if (!n) return [];
-    var max = targets[n - 1] > 0 ? targets[n - 1] : 1;
+    var fromFirst = !!(opts && opts.fromFirst) && n > 1;
     var room = n > 1 ? (hi - lo) / (n - 1) : 0;
-    var g = Math.min(gap, room);
     var out = [];
     var i;
+    var base = fromFirst ? targets[0] : 0;
+    var span = targets[n - 1] - base;
+    if ((opts && opts.even) || (fromFirst && !(span > 0))) {
+      for (i = 0; i < n; i++) out.push(fromFirst ? lo + i * room : lo + ((i + 1) * (hi - lo)) / n);
+      return out;
+    }
+    var max = targets[n - 1] > 0 ? targets[n - 1] : 1;
+    var g = Math.min(gap, room);
     for (i = 0; i < n; i++) {
-      var p = Math.min(hi, Math.max(lo, (targets[i] / max) * 100));
+      var p = fromFirst ? lo + ((targets[i] - base) / span) * (hi - lo) : (targets[i] / max) * 100;
+      p = Math.min(hi, Math.max(lo, p));
       if (i > 0 && p < out[i - 1] + g) p = out[i - 1] + g;
       out.push(p);
     }
@@ -470,6 +481,49 @@
     }
     return 100;
   }
+
+  // One-line milestone texts: how far (px) to move each so none leaves
+  // left..right and neighbours stay `gap` px apart, each as close to its own
+  // place under its icon as that allows. items = [{ left, width }] in order.
+  // When they can't all fit, the last ones keep inside and the first overlap.
+  function ccSpreadLabels(items, left, right, gap) {
+    var n = items.length;
+    var pos = [];
+    var i;
+    for (i = 0; i < n; i++) {
+      var x = Math.max(items[i].left, left);
+      if (i > 0) x = Math.max(x, pos[i - 1] + items[i - 1].width + gap);
+      pos.push(x);
+    }
+    for (i = n - 1; i >= 0; i--) {
+      var lim = i === n - 1 ? right - items[i].width : pos[i + 1] - gap - items[i].width;
+      if (pos[i] > lim) pos[i] = Math.max(lim, left);
+    }
+    var out = [];
+    for (i = 0; i < n; i++) out.push(pos[i] - items[i].left);
+    return out;
+  }
+
+  // One-line milestone texts wider together than left..right (long texts on a
+  // phone): the factor, down to `min`, to multiply their text size by so they
+  // fit side by side `gap` px apart. 1 = they already fit.
+  function ccLabelScale(items, left, right, gap, min) {
+    var total = 0;
+    for (var i = 0; i < items.length; i++) total += items[i].width;
+    var room = right - left - gap * Math.max(0, items.length - 1);
+    return total > room && total > 0 ? Math.max(min, room / total) : 1;
+  }
+
+  // A milestone's own icon picture (Cart Editor → milestone icon → picture
+  // link): an https link, else ''. No quotes, brackets, spaces or backslashes,
+  // so it is safe inside src="".
+  function ccMilestoneIconLink(v) {
+    var s = typeof v === 'string' ? v.trim() : '';
+    return s.length <= 1000 && /^https:\/\/[^\s"'<>()\\]+$/.test(s) ? s : '';
+  }
+
+  // The "%" milestone icon (viewBox 0 0 20 20): two rings and a slash.
+  var CC_PERCENT_GLYPH = '<path fill-rule="evenodd" d="M6 3a3 3 0 1 1 0 6a3 3 0 1 1 0-6Zm0 1.7a1.3 1.3 0 1 0 0 2.6a1.3 1.3 0 1 0 0-2.6ZM14 11a3 3 0 1 1 0 6a3 3 0 1 1 0-6Zm0 1.7a1.3 1.3 0 1 0 0 2.6a1.3 1.3 0 1 0 0-2.6Z"/><path d="M16.07 3.93a.8.8 0 0 1 0 1.13l-11 11a.8.8 0 0 1-1.13-1.13l11-11a.8.8 0 0 1 1.13 0Z"/>';
 
   // Puts a formatted amount ("₹2,524.00") in place of `tag` ("{amount}"). A
   // currency sign the merchant typed right before the tag ("Add ₹{amount}")
@@ -823,14 +877,12 @@
     const rawTiers = Array.isArray(data.tiers) ? data.tiers : [];
     const parsedTiers = rawTiers
       .map((t) => {
-        // Robustly parse target: try multiple fields, coerce to number.
-        // The admin editor always writes the merchant's entered threshold
-        // into minValue/minimumSpend (kept in sync on save/load) whether the
-        // tier is an amount or an item-count target — minQuantity is a
-        // legacy field that's never actually populated by the UI. Read
-        // minValue/minimumSpend first regardless of mode so item-count tiers
-        // don't fall through to a bogus default of 1.
-        const target = parseFloat(t.minValue) || parseFloat(t.minimumSpend) || parseFloat(t.minQuantity) || parseFloat(t.target) || (mode === 'quantity' ? 1 : 0);
+        // The milestone's value (an amount, or items in count mode): the Cart
+        // Editor edits minimumSpend, and minValue was only set when the editor
+        // loaded, so an edited (or mode-switched) milestone kept its old
+        // minValue in blobs saved before the editor synced them: ₹799 showed
+        // as "799 items". minimumSpend first; minValue for older blobs.
+        const target = parseFloat(t.minimumSpend) || parseFloat(t.minValue) || parseFloat(t.minQuantity) || parseFloat(t.target) || (mode === 'quantity' ? 1 : 0);
         return {
           id: t.id,
           target: target,
@@ -884,6 +936,8 @@
           // of silently falling back to 'gift' every time.
           iconPreset: t.icon || t.iconPreset || 'gift',
           iconCustomSvg: t.iconCustomSvg || '',
+          // Cart Editor → milestone icon → picture link (https only, else '').
+          iconImage: ccMilestoneIconLink(t.iconImage || t.icon_image || ''),
         };
       })
       .sort((a, b) => a.target - b.target);
@@ -919,6 +973,12 @@
       // Cart Editor → Progress Bar → "Keep visible while scrolling": pinned to
       // the top (or bottom, with placement bottom) of the drawer's item list.
       sticky: data.sticky === true,
+      // Cart Editor → Progress Bar → Milestone layout: texts kept on one line
+      // (moved apart, never wrapped), milestones spread evenly instead of by
+      // amount, the first milestone at the start of the bar.
+      labelOneLine: data.labelOneLine === true,
+      spacing: data.spacing === 'even' ? 'even' : 'amount',
+      firstAtStart: data.firstAtStart === true,
       // The admin's ProgressBarSection saves this field as `position`
       // (defaultCartEditorState.body.progressBar.position) — `placement` is
       // never actually written, so without the `data.position` fallback the
@@ -3449,10 +3509,14 @@
       '<svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M19 3H5L2 9l10 12L22 9l-3-6zM9.62 8l1.5-3h1.76l1.5 3H9.62zM11 10v6.68L5.44 10H11zm2 0h5.56L13 16.68V10zM19.26 8h-2.65l-1.5-3h2.65l1.5 3zM6.24 5h2.65l-1.5 3H4.74l1.5-3z"/></svg>',
     // ₹ sign alone (app/utils/coupon-style.shared.js RUPEE_GLYPH_PATHS).
     rupee: '<svg viewBox="5.5 5 9 10" fill="currentColor" width="20" height="20"><path d="M7.6 5.9h4.8a.6.6 0 0 1 0 1.2H7.6a.6.6 0 0 1 0-1.2Z"/><path d="M7.6 8.15h4.8a.6.6 0 0 1 0 1.2H7.6a.6.6 0 0 1 0-1.2Z"/><path d="M9.2 5.9a2.85 2.85 0 0 1 0 5.7H7.6a.6.6 0 0 1 0-1.2h1.6a1.65 1.65 0 0 0 0-3.3Z"/><path d="M8.35 11.25l.85-.85 3.1 3.3a.6.6 0 0 1-.87.83Z"/></svg>',
+    // The "%" sign (CC_PERCENT_GLYPH, app/utils/progress-layout.shared.js).
+    percent: '<svg viewBox="0 0 20 20" fill="currentColor" width="20" height="20">' + CC_PERCENT_GLYPH + '</svg>',
     lock: '<svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.89 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg>',
   };
 
   function getMilestoneIconHtml(tier, fillColor) {
+    // The merchant's own picture (checked https link, no quotes or brackets).
+    if (tier.iconImage) return `<img src="${escapeHtml(tier.iconImage)}" alt="" loading="eager" style="width:100%;height:100%;object-fit:contain;display:block;">`;
     let svg = '';
     if (tier.iconType === 'custom' && tier.iconCustomSvg) {
       svg = tier.iconCustomSvg;
@@ -4293,7 +4357,10 @@
         // {target} is the tier's full configured threshold, not the
         // remaining amount.
         // The default keeps {amount} for fillProgressMessageTemplate below.
-        const progressTemplate = pInfo.upcoming.progressMessage || bxT('storefront.progress.away', 'You\'re {amount} away from unlocking {reward}!', { amount: '{amount}', reward: nextLabel });
+        // Item count mode names the unit ("2 items away"); it used to say "You're 2 away".
+        const progressTemplate = pInfo.upcoming.progressMessage || (pInfo.mode === 'quantity'
+          ? bxT('storefront.progress.items_away', 'You\'re {count, plural, one {# item} other {# items}} away from unlocking {reward}!', { count: remaining, reward: nextLabel })
+          : bxT('storefront.progress.away', 'You\'re {amount} away from unlocking {reward}!', { amount: '{amount}', reward: nextLabel }));
         const progressMsg = fillProgressMessageTemplate(progressTemplate, {
           amountStr: pInfo.mode === 'quantity' ? String(remaining) : formatMoney(pInfo.nextAmount),
           itemsStr: String(remaining),
@@ -4323,14 +4390,15 @@
       // applied here, so the storefront always rendered a fixed pill shape
       // regardless of what was saved.)
       const trackRadius = progress.borderRadius ?? 8;
-      pbHtml += `<div class="cc-ms-track" style="position:relative;width:calc(100% - 20px);height:8px;margin:8px 10px 48px 10px;background:${progress.barBackgroundColor || '#e2e8f0'
+      const msOneLine = progress.labelOneLine === true;
+      pbHtml += `<div class="cc-ms-track${msOneLine ? ' cc-ms-track--line' : ''}" style="position:relative;width:calc(100% - 20px);height:8px;margin:8px 10px 48px 10px;background:${progress.barBackgroundColor || '#e2e8f0'
         };border-radius:${trackRadius}px;">`;
 
       // Milestones at least 20% apart (in order), the fill drawn against the
       // same positions (ccMilestonePositions / ccProgressFill): close targets
       // far below the last one used to pile up at the start of the bar.
       const msTargets = pInfo.tiers.map((t) => t.target);
-      const msPos = ccMilestonePositions(msTargets, 3, 97, 20);
+      const msPos = ccMilestonePositions(msTargets, 3, 97, 20, { even: progress.spacing === 'even', fromFirst: progress.firstAtStart === true });
       const fillPercent = ccProgressFill(pInfo.currentVal, msTargets, msPos);
 
       // 1. The progress bar filler
@@ -4362,7 +4430,7 @@
         const iconFill = progress.iconColor || progress.icon_color || fgColor;
         const iconHtml = getMilestoneIconHtml(ms, isCompleted ? '#ffffff' : iconFill);
         const nodeSize = 24;
-        const iconSize = 13;
+        const iconSize = ms.iconImage ? 14 : 13; // a picture fills a little more of the circle
 
         // Size this tier's label to the gap toward its nearest neighbor so
         // adjacent labels never overlap when tiers are close together in
@@ -4382,7 +4450,7 @@
         pbHtml += `<span style="width:${iconSize}px;height:${iconSize}px;display:flex;align-items:center;justify-content:center;line-height:0;">${iconHtml}</span>`;
         pbHtml += `</div>`;
 
-        const amountDisplay = pInfo.mode === 'amount' ? formatMoney(ms.target) : ms.target + ' items';
+        const amountDisplay = pInfo.mode === 'quantity' ? bxT('storefront.drawer.items', '{count, plural, one {# item} other {# items}}', { count: ms.target }) : formatMoney(ms.target);
         const tierLabel = ms.title || ms.description;
 
         // Must be position:absolute (top:100%, relative to the node-sized
@@ -4391,7 +4459,7 @@
         // label joined the flex column it would count toward the wrapper's
         // height, which pulls that centering point up and drags the label
         // back over the track/badge instead of sitting cleanly below the node.
-        pbHtml += `<div class="cc-ms-label" style="position:absolute;top:100%;left:50%;transform:translateX(-50%);margin-top:6px;width:${labelWidthPx}px;display:flex;flex-direction:column;align-items:center;gap:2px;pointer-events:none;">`;
+        pbHtml += `<div class="cc-ms-label" style="position:absolute;top:100%;left:50%;transform:translateX(-50%);margin-top:6px;width:${msOneLine ? 'max-content' : labelWidthPx + 'px'};display:flex;flex-direction:column;align-items:center;gap:2px;pointer-events:none;">`;
         if (isCompleted) {
           pbHtml += `<div style="font-size:7px;font-weight:700;color:#059669;background:#d1fae5;padding:1px 5px;border-radius:3px;white-space:nowrap;letter-spacing:0.3px;">${escapeHtml(bxT('storefront.progress.reached', 'REACHED'))}</div>`;
         } else if (!progress.hideMilestoneAmount) {
@@ -4412,7 +4480,11 @@
         // inside a word when that word alone doesn't fit — normal text still
         // wraps at spaces first.
         if (tierLabel) {
-          pbHtml += `<div style="width:100%;font-size:8px;color:${iconFill};font-weight:600;white-space:normal;overflow-wrap:break-word;line-height:1.3;text-align:center;">${escapeHtml(tierLabel)}</div>`;
+          // One line (Milestone layout): never wrapped; ccFitProgressLabels
+          // moves texts that would run into each other apart.
+          pbHtml += msOneLine
+            ? `<div class="cc-ms-text" style="font-size:8px;color:${iconFill};font-weight:600;white-space:nowrap;line-height:1.3;text-align:center;">${escapeHtml(tierLabel)}</div>`
+            : `<div style="width:100%;font-size:8px;color:${iconFill};font-weight:600;white-space:normal;overflow-wrap:break-word;line-height:1.3;text-align:center;">${escapeHtml(tierLabel)}</div>`;
         }
         pbHtml += `</div></div>`;
       });
@@ -4778,15 +4850,36 @@
     if (!tr.width) return;
     const box = (track.closest('.cc-progress-section') || track).getBoundingClientRect();
     let bottom = tr.bottom;
-    track.querySelectorAll('.cc-ms-label').forEach((el) => {
-      el.style.marginLeft = '0px';
-      const r = el.getBoundingClientRect();
-      let shift = 0;
-      if (r.right > box.right - 2) shift = box.right - 2 - r.right;
-      if (r.left + shift < box.left + 2) shift = box.left + 2 - r.left;
-      if (shift) el.style.marginLeft = Math.round(shift) + 'px';
-      bottom = Math.max(bottom, r.bottom);
-    });
+    const labels = Array.prototype.slice.call(track.querySelectorAll('.cc-ms-label'));
+    labels.forEach((el) => { el.style.marginLeft = '0px'; });
+    if (track.classList.contains('cc-ms-track--line')) {
+      // One-line texts: a little smaller when too long to sit side by side
+      // (ccLabelScale, never under 6px), then inside the section and 6px
+      // apart (ccSpreadLabels).
+      const texts = Array.prototype.slice.call(track.querySelectorAll('.cc-ms-text'));
+      texts.forEach((t) => { t.style.fontSize = '8px'; });
+      const measureLabels = () => labels.map((el) => el.getBoundingClientRect());
+      let rects = measureLabels();
+      const k = ccLabelScale(rects.map((r) => ({ width: r.width })), box.left + 2, box.right - 2, 6, 0.75);
+      if (k < 1) {
+        texts.forEach((t) => { t.style.fontSize = Math.floor(8 * k * 4) / 4 + 'px'; });
+        rects = measureLabels();
+      }
+      const shifts = ccSpreadLabels(rects.map((r) => ({ left: r.left, width: r.width })), box.left + 2, box.right - 2, 6);
+      labels.forEach((el, i) => {
+        if (shifts[i]) el.style.marginLeft = Math.round(shifts[i]) + 'px';
+        bottom = Math.max(bottom, rects[i].bottom);
+      });
+    } else {
+      labels.forEach((el) => {
+        const r = el.getBoundingClientRect();
+        let shift = 0;
+        if (r.right > box.right - 2) shift = box.right - 2 - r.right;
+        if (r.left + shift < box.left + 2) shift = box.left + 2 - r.left;
+        if (shift) el.style.marginLeft = Math.round(shift) + 'px';
+        bottom = Math.max(bottom, r.bottom);
+      });
+    }
     // Space under the labels (Design → Layout; default 10px, at least 48 in all).
     const labelGap = (ccIsPhone() ? ccPhone() : ccDesktop()).progressLabelGap;
     track.style.marginBottom = Math.max(38 + labelGap, Math.ceil(bottom - tr.bottom) + labelGap) + 'px';

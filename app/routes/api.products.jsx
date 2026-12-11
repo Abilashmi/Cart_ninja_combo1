@@ -1,6 +1,7 @@
 import { authenticate } from '../shopify.server';
 import { toGrams } from '../utils/combo-weight.shared.js';
 import { loadCollectionMembers } from '../services/collection-members.server';
+import { adminGraphql, mapLimit } from '../services/admin-graphql.server';
 
 // Variants (with Shopify weights) let the builder preview add real variants
 // and price weight-priced boxes (The Weight Box / weight pricing); summary,
@@ -82,10 +83,12 @@ export async function loader({ request }) {
     return Response.json({});
   }
 
+  // A box combo's collections, a few at once (they used to load one after
+  // another, so 4 collections took 4 waits); THROTTLED answers are retried.
   const result = {};
-  for (const h of handles) {
+  await mapLimit(handles, 3, async (h) => {
     try {
-      const res = await admin.graphql(`
+      const data = await adminGraphql(admin, `
         query GetCollectionByHandle($handle: String!) {
           collectionByHandle(handle: $handle) {
             products(first: 50) {
@@ -96,17 +99,14 @@ export async function loader({ request }) {
           }
         }
         ${PRODUCT_FRAGMENT}
-      `, { variables: { handle: h } });
-
-      const json = await res.json();
-      const collection = json.data?.collectionByHandle;
-      const edges = collection?.products?.edges || [];
+      `, { handle: h });
+      const edges = data.collectionByHandle?.products?.edges || [];
       result[h] = edges.map(edge => formatProduct(edge.node));
     } catch (err) {
       console.error(`[api.products] Error fetching "${h}":`, err);
       result[h] = [];
     }
-  }
+  });
 
   return Response.json(result);
 }

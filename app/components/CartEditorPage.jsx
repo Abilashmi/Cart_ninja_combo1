@@ -3,6 +3,7 @@ import { useCallback, useState, useRef } from 'react';
 import { Frame, Toast } from '@shopify/polaris';
 import { CartEditorProvider, useCartEditor } from '../context/CartEditorContext';
 import { withoutLegacyBarColors } from '../utils/progress-bar-colors.shared.js';
+import { withSyncedMilestones } from '../utils/progress-mode.shared.js';
 import { announcementMessages, clampInterval } from '../utils/announcement.shared.js';
 import { footerExtras } from '../utils/cart-footer-extras.shared.js';
 import { sanitizeContinueShopping } from '../utils/continue-shopping.shared.js';
@@ -48,7 +49,10 @@ function CartEditorContent() {
     setSaveStatus('saving');
     lastGiftDiscount = null;
     setGiftNotice('');
-    const pb  = body.progressBar;
+    // One value per milestone: the editor edits minimumSpend (an amount, or items
+    // in count mode); minValue / minQuantity are copies other readers use (the
+    // storefront, the free gift discount), kept equal so none goes stale.
+    const pb  = withSyncedMilestones(body.progressBar);
     const cs  = body.couponSlider;
     const up  = body.upsellProducts;
     const cb  = footer.checkoutButton;
@@ -152,7 +156,7 @@ function CartEditorContent() {
           enable_confetti:        pb.confetti           ?? pb.enableConfetti ?? 1,
           tiers: (pb.tiers || []).map((t, i) => ({
             min_value:      t.minimumSpend  ?? t.minValue ?? 0,
-            min_quantity:   t.minQuantity   ?? 0,
+            min_quantity:   pb.mode === 'count' ? (t.minimumSpend ?? t.minQuantity ?? 0) : (t.minQuantity ?? 0),
             description:    t.description   || 'Milestone',
             reward_type:    t.rewardType    || 'free_shipping',
             icon_type:      t.iconType      || 'preset',
@@ -168,6 +172,7 @@ function CartEditorContent() {
             reward_variants: t.rewardVariants || {},
             reward_badge_label: t.rewardBadgeLabel || '',
             reward_note:    t.rewardNote || '',
+            icon_image:     t.iconImage || '',
             sort_order:     i,
           })),
         }),

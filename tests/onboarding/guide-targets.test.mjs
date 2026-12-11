@@ -20,7 +20,7 @@ const FILES = {
   cart: ['app/components/CartEditorSidebar.jsx', 'app/components/CartPreview.jsx'],
   fbt: 'app/routes/app.fbt.jsx',
   coupon: 'app/routes/app.productwidget.jsx',
-  combo: ['app/routes/app.bundles._index.jsx', 'app/routes/app.bundles.customize.jsx', 'app/components/bundles/TemplateManager.jsx', 'app/components/customization/AdvancedSection.jsx', 'app/components/customization/BuilderActionBar.jsx'],
+  combo: ['app/routes/app.bundles._index.jsx', 'app/routes/app.bundles.customize.jsx', 'app/components/bundles/TemplateManager.jsx', 'app/components/customization/BuilderSidebar.jsx', 'app/components/customization/BuilderActionBar.jsx'],
   packs: ['app/routes/app.packs._index.jsx', 'app/components/packs/PackBuilder.jsx'],
   discounts: ['app/routes/app.coupons.jsx', 'app/routes/app.discounts.create.jsx'],
   brix_ai: 'app/components/ai-agent/BrixAiPage.jsx',

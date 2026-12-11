@@ -19,6 +19,7 @@ import { mergeInstructionRules } from '../utils/pairing.shared';
 import { withTimeout } from '../utils/with-timeout';
 import { fetchCartDrawerRecord, persistCartDrawerRecord } from './cart-drawer-record.server';
 import { cleanBannerImage, cleanBannerPlacement, cleanBannerSpacing, DEFAULT_BANNER_PLACEMENT, BANNER_SPACING_DEFAULT } from '../utils/cart-banner.shared';
+import { milestoneIconLink } from '../utils/progress-layout.shared.js';
 
 // Ceiling for a single Shopify Admin API call made from a save path.
 const SHOPIFY_CALL_TIMEOUT_MS = 20_000;
@@ -171,6 +172,16 @@ export async function ensureRewardNoteColumn(db) {
     { name: 'reward_note', ddl: '`reward_note` VARCHAR(80) NULL' },
   ]);
 }
+// A milestone's own icon picture (Cart Editor → milestone icon → picture link).
+export async function ensureMilestoneIconImageColumn(db) {
+  await ensureColumns(db, 'progress_bar_tiers.icon_image', 'progress_bar_tiers', [
+    { name: 'icon_image', ddl: '`icon_image` VARCHAR(1000) NULL' },
+  ]);
+}
+function cleanIconImage(v) {
+  return milestoneIconLink(v) || null;
+}
+
 function cleanRewardNote(v) {
   const s = String(v ?? '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, REWARD_NOTE_MAX);
   return s || null;
@@ -409,6 +420,7 @@ export async function saveProgressBarSettings(shop, planKey, patch) {
   await ensureRewardPricingColumn(db);
   await ensureRewardVariantColumns(db);
   await ensureRewardNoteColumn(db);
+  await ensureMilestoneIconImageColumn(db);
   const ex = (await fetchProgressBar(db, shop)) || {};
 
   const progressBarAllowed = canPublishFeature(planKey, 'progress_bar');
@@ -465,8 +477,8 @@ export async function saveProgressBarSettings(shop, planKey, patch) {
           INSERT INTO progress_bar_tiers
             (shop_domain, settings_id, min_value, min_quantity, description,
              reward_type, icon_type, icon_preset, icon_custom_svg, reward_products, reward_pricing,
-             reward_variants, reward_badge_label, reward_note, is_active, sort_order)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)
+             reward_variants, reward_badge_label, reward_note, icon_image, is_active, sort_order)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)
         `, [
           shop, settingsId,
           t.min_value ?? t.minValue ?? 0,
@@ -487,6 +499,9 @@ export async function saveProgressBarSettings(shop, planKey, patch) {
           cleanRewardNote(t.reward_note !== undefined || t.rewardNote !== undefined
             ? (t.reward_note ?? t.rewardNote)
             : ex.tiers?.[i]?.reward_note),
+          cleanIconImage(t.icon_image !== undefined || t.iconImage !== undefined
+            ? (t.icon_image ?? t.iconImage)
+            : ex.tiers?.[i]?.icon_image),
           i,
         ]);
       }

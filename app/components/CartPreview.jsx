@@ -18,7 +18,7 @@ import { bannerSlot, bannerSources, bannerVisible } from '../utils/cart-banner.s
 import { footerExtras } from '../utils/cart-footer-extras.shared';
 import { drawerThemeCss, sanitizeDrawerTheme } from '../utils/drawer-theme.shared.js';
 import { SECTION_LABELS as ARRANGE_LABELS, deriveSectionOrder, moveSection, sanitizeSectionOrder } from '../utils/section-order.shared.js';
-import { milestonePositions, progressFill, fillMoneyTag } from '../utils/progress-layout.shared.js';
+import { milestonePositions, progressFill, fillMoneyTag, spreadLabels, labelScale, milestoneIconLink, PERCENT_GLYPH_PATHS } from '../utils/progress-layout.shared.js';
 // The storefront drawer's own stylesheet for item rows, pricing summary and the
 // image banner, so the preview draws them exactly like the live drawer. Linked
 // from the app's /brix_cart_ui.css route, never imported from extensions/
@@ -83,6 +83,12 @@ function RupeeIcon({ width = '13', height = '13', fill = 'currentColor' }) {
   return <svg viewBox={RUPEE_GLYPH_VIEWBOX} width={width} height={height} fill={fill} dangerouslySetInnerHTML={{ __html: RUPEE_GLYPH_PATHS }} />;
 }
 
+// The % sign: the same paths as the storefront's CC_ICON_PRESETS.percent.
+function PercentIcon({ width = '13', height = '13', fill = 'currentColor' }) {
+  // eslint-disable-next-line react/no-danger -- fixed built-in SVG paths
+  return <svg viewBox="0 0 20 20" width={width} height={height} fill={fill} dangerouslySetInnerHTML={{ __html: PERCENT_GLYPH_PATHS }} />;
+}
+
 export const TIER_ICON_MAP = {
   gift: GiftCardFilledIcon,
   shipping: DeliveryFilledIcon,
@@ -90,6 +96,7 @@ export const TIER_ICON_MAP = {
   trophy: RewardIcon,
   diamond: DiamondIcon,
   rupee: RupeeIcon,
+  percent: PercentIcon,
 };
 
 const MOCK_PREVIEW_COUPONS = [
@@ -325,6 +332,31 @@ function ProgressBarPreview({ pb, lockBadge, cartTotal, cartCount, phone = null,
   const celebratedRef = useRef(new Set());
   const queueRef = useRef([]);
 
+  // One-line milestone texts: a little smaller when too long to sit side by
+  // side (never under 6px), then kept inside the bar's box and 6px apart, like
+  // the storefront's ccFitProgressLabels (measured after each draw; the
+  // preview may be scaled, so px are converted back to CSS px).
+  const trackRef = useRef(null);
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track) return;
+    const labels = Array.from(track.querySelectorAll('[data-ms-label]'));
+    const texts = Array.from(track.querySelectorAll('[data-ms-text]'));
+    labels.forEach((el) => { el.style.marginLeft = '0px'; });
+    texts.forEach((t) => { t.style.fontSize = '8px'; });
+    if (!pb.labelOneLine || !labels.length) return;
+    const box = (track.closest('.cart-preview-progress') || track).getBoundingClientRect();
+    const scale = track.offsetWidth ? track.getBoundingClientRect().width / track.offsetWidth : 1;
+    let rects = labels.map((el) => el.getBoundingClientRect());
+    const k = labelScale(rects.map((r) => ({ width: r.width })), box.left + 2, box.right - 2, 6 * scale, 0.75);
+    if (k < 1) {
+      texts.forEach((t) => { t.style.fontSize = `${Math.floor(8 * k * 4) / 4}px`; });
+      rects = labels.map((el) => el.getBoundingClientRect());
+    }
+    const shifts = spreadLabels(rects.map((r) => ({ left: r.left, width: r.width })), box.left + 2, box.right - 2, 6 * scale);
+    labels.forEach((el, i) => { if (shifts[i]) el.style.marginLeft = `${Math.round(shifts[i] / (scale || 1))}px`; });
+  });
+
   useEffect(() => {
     const newlyCompleted = tiers.filter((t) => currentValue >= t.minimumSpend && !celebratedRef.current.has(t.id));
     newlyCompleted.forEach((t) => {
@@ -384,7 +416,8 @@ function ProgressBarPreview({ pb, lockBadge, cartTotal, cartCount, phone = null,
   // Milestones at least 20% apart, the fill drawn against the same positions
   // (like the storefront drawer): close targets used to pile up.
   const msTargets = tiers.map((t) => t.minimumSpend);
-  const msPos = milestonePositions(msTargets, 0, 100, 20);
+  const msPos = milestonePositions(msTargets, 0, 100, 20, { even: pb.spacing === 'even', fromFirst: pb.firstAtStart === true });
+  const oneLine = pb.labelOneLine === true;
   const fillPct = progressFill(currentValue, msTargets, msPos);
   const nextTier = tiers.find((t) => currentValue < t.minimumSpend);
   // Math.ceil (not round) plus a floor of 1: a fractional remainder like
@@ -400,8 +433,12 @@ function ProgressBarPreview({ pb, lockBadge, cartTotal, cartCount, phone = null,
   // items away"), so using the "wrong" one for the configured progress mode
   // still shows a real number, never breaks. {target} is the tier's full
   // configured threshold, not the remaining amount.
+  // Count mode's own default names the unit ("2 items away"), like the storefront.
+  const itemsWord = (n) => (n === 1 ? 'item' : 'items');
   const progressMessageText = nextTier ? fillProgressMessageTemplate(
-    nextTier.progressMessage || `You're {amount} away from unlocking ${nextTierLabel}!`,
+    nextTier.progressMessage || (isCount
+      ? `You're {items} ${itemsWord(remaining)} away from unlocking ${nextTierLabel}!`
+      : `You're {amount} away from unlocking ${nextTierLabel}!`),
     {
       amountStr: isCount ? String(remaining) : formatMoney(remainingSpend),
       itemsStr: String(remaining),
@@ -442,7 +479,7 @@ function ProgressBarPreview({ pb, lockBadge, cartTotal, cartCount, phone = null,
         )}
       </div>
 
-      <div style={{ position: 'relative', paddingBottom: `${trackBottomPadding}px`, margin: '0 36px' }}>
+      <div ref={trackRef} style={{ position: 'relative', paddingBottom: `${trackBottomPadding}px`, margin: '0 36px' }}>
         <div style={{ height: '8px', borderRadius: `${radius}px`, backgroundColor: bgColor, position: 'relative', overflow: 'visible' }}>
           <div style={{ position: 'absolute', left: 0, top: 0, height: '100%', width: `${fillPct}%`, backgroundColor: fillColor, borderRadius: `${radius}px`, transition: 'width 0.3s ease' }} />
         </div>
@@ -454,15 +491,18 @@ function ProgressBarPreview({ pb, lockBadge, cartTotal, cartCount, phone = null,
           const labelWidth = Math.max(56, Math.min(90, Math.floor(gapPct * 2.6) - 4));
           const unlocked = currentValue >= tier.minimumSpend;
           const IconComp = TIER_ICON_MAP[tier.icon] ?? GiftCardFilledIcon;
+          const iconImage = milestoneIconLink(tier.iconImage);
           return (
             <div key={tier.id} style={{ position: 'absolute', left: `${pct}%`, top: '4px', transform: 'translate(-50%, -50%)', display: 'flex', flexDirection: 'column', alignItems: 'center', zIndex: 1 }}>
               <div style={{ width: '24px', height: '24px', borderRadius: '50%', background: unlocked ? fillColor : '#ffffff', border: `2px solid ${fillColor}`, display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 1px 4px rgba(0,0,0,0.15)', flexShrink: 0 }}>
                 <span style={{ color: unlocked ? '#ffffff' : iconColor, display: 'flex', lineHeight: 0 }}>
-                  <IconComp width="13" height="13" fill="currentColor" />
+                  {iconImage
+                    ? <img src={iconImage} alt="" style={{ width: 14, height: 14, objectFit: 'contain', display: 'block' }} />
+                    : <IconComp width="13" height="13" fill="currentColor" />}
                 </span>
               </div>
               {/* left:50% + translateX(-50%) centres the label under the icon's midpoint, preventing edge-tier overflow */}
-              <div style={{ position: 'absolute', top: '100%', left: '50%', transform: 'translateX(-50%)', marginTop: '6px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px' }}>
+              <div data-ms-label="" style={{ position: 'absolute', top: '100%', left: '50%', transform: 'translateX(-50%)', marginTop: '6px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px' }}>
                 {unlocked ? (
                   <div style={{ fontSize: '7px', fontWeight: 700, color: '#059669', background: '#d1fae5', padding: '1px 5px', borderRadius: '3px', whiteSpace: 'nowrap', letterSpacing: '0.3px' }}>REACHED</div>
                 ) : (
@@ -470,7 +510,7 @@ function ProgressBarPreview({ pb, lockBadge, cartTotal, cartCount, phone = null,
                   // pill — the title/description label below is unaffected.
                   !pb.hideMilestoneAmount && (
                     <div style={{ fontSize: '9px', color: '#374151', background: '#f3f4f6', border: '1px solid #e5e7eb', borderRadius: '5px', padding: '2px 6px', fontWeight: 500, whiteSpace: 'nowrap' }}>
-                      {isCount ? `${tier.minimumSpend}` : formatMoney(tier.minimumSpend)}
+                      {isCount ? `${tier.minimumSpend} ${itemsWord(Number(tier.minimumSpend))}` : formatMoney(tier.minimumSpend)}
                     </div>
                   )
                 )}
@@ -482,7 +522,9 @@ function ProgressBarPreview({ pb, lockBadge, cartTotal, cartCount, phone = null,
                     their content instead of stretching them, so without a width
                     here the text has no real box to wrap against. */}
                 {(tier.title || tier.description) && (
-                  <div style={{ width: `${labelWidth}px`, fontSize: '8px', color: iconColor, fontWeight: 600, whiteSpace: 'normal', overflowWrap: 'break-word', lineHeight: 1.3, textAlign: 'center' }}>
+                  <div data-ms-text="" style={oneLine
+                    ? { fontSize: '8px', color: iconColor, fontWeight: 600, whiteSpace: 'nowrap', lineHeight: 1.3, textAlign: 'center' }
+                    : { width: `${labelWidth}px`, fontSize: '8px', color: iconColor, fontWeight: 600, whiteSpace: 'normal', overflowWrap: 'break-word', lineHeight: 1.3, textAlign: 'center' }}>
                     {tier.title || tier.description}
                   </div>
                 )}

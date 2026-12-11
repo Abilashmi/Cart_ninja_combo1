@@ -513,6 +513,7 @@
   "storefront.pay.save_amount": "({amount} சேமிப்பு)",
   "storefront.progress.all_unlocked": "அனைத்துப் பரிசுகளும் கிடைத்தன!",
   "storefront.progress.away": "{reward} பெற இன்னும் {amount} மட்டுமே!",
+  "storefront.progress.items_away": "{reward} பெற இன்னும் {count, plural, one {# பொருள்} other {# பொருட்கள்}} மட்டுமே!",
   "storefront.progress.next_reward": "உங்கள் அடுத்த பரிசு",
   "storefront.progress.reached": "கிடைத்தது",
   "storefront.progress.unlocked": "வாழ்த்துகள்! உங்களுக்கு {reward} கிடைத்தது!",

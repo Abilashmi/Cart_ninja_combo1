@@ -370,6 +370,69 @@ await check('20. slow check: waits for it (no early redirect), and gives up afte
   await hung.context.close();
 });
 
+// ── Build a Combo dashboard: browser drafts the builder kept ──
+const DRAFT_KEY = (id) => `brix-combo-draft:demo.myshopify.com:${id}`;
+async function dashboardWithDrafts(drafts) {
+  const { page, context } = await newPage();
+  await context.addInitScript(({ drafts }) => {
+    window.__TEMPLATES = [
+      { id: 5, title: 'My combo', active: true, createdAt: '2026-12-01T10:00:00Z', updatedAt: '2026-12-01T10:00:00Z', config: { layout: 'layout2' } },
+      { id: 6, title: 'Other combo', active: false, createdAt: '2026-12-02T10:00:00Z', updatedAt: '2026-12-02T10:00:00Z', config: { layout: 'layout2' } },
+    ];
+    if (sessionStorage.getItem('drafts-seeded')) return; // only once per test, so a discard sticks
+    sessionStorage.setItem('drafts-seeded', '1');
+    for (const [key, value] of Object.entries(drafts)) localStorage.setItem(key, JSON.stringify(value));
+  }, { drafts });
+  await page.goto(`${base}/app/bundles-real`);
+  return { page, context };
+}
+const now = Date.now();
+
+await check('21. dashboard lists unsaved combo drafts (saved + new), tags the template row, discards one', async () => {
+  const { page, context } = await dashboardWithDrafts({
+    [DRAFT_KEY(5)]: { savedAt: now - 5 * 60000, form: { config: { layout: 'layout2' }, title: 'My combo v2' } },
+    [DRAFT_KEY('new')]: { savedAt: now - 60000, form: { config: { layout: 'layout5' }, title: 'Rice box' } },
+    [DRAFT_KEY(99)]: { savedAt: now, form: { config: { layout: 'layout2' }, title: 'Gone' } }, // template not listed: hidden, not deleted
+    'brix-combo-draft:other.myshopify.com:5': { savedAt: now, form: { config: {}, title: 'Other shop' } },
+  });
+  const card = page.getByTestId('combo-drafts');
+  await card.waitFor();
+  const rows = card.getByTestId('combo-draft-row');
+  assert.equal(await rows.count(), 2);
+  const text = await card.innerText();
+  assert.ok(/Rice box \(new Weight Box\)/.test(text), text);
+  assert.ok(text.includes('My combo') && text.includes('Saved 5 min ago'), text);
+  assert.ok(text.indexOf('Rice box') < text.indexOf('My combo'), 'newest first');
+  assert.equal(await page.getByTestId('tpl-stat-drafts').innerText(), '2 unsaved drafts');
+  const row5 = page.locator('tr', { hasText: 'My combo' });
+  assert.equal(await row5.getByText('Unsaved changes').count(), 1);
+  assert.equal(await page.locator('tr', { hasText: 'Other combo' }).getByText('Unsaved changes').count(), 0);
+  // Discard the new combo's draft.
+  await rows.filter({ hasText: 'Rice box' }).getByRole('button', { name: 'Discard' }).click();
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid=combo-draft-row]').length === 1);
+  assert.equal(await page.evaluate((k) => localStorage.getItem(k), DRAFT_KEY('new')), null);
+  assert.ok(await page.evaluate((k) => localStorage.getItem(k), DRAFT_KEY(99)), 'a draft of a template the list lacks is kept');
+  assert.equal(await page.getByTestId('tpl-stat-drafts').innerText(), '1 unsaved draft');
+  await page.reload();
+  await card.waitFor();
+  assert.equal(await card.getByTestId('combo-draft-row').count(), 1);
+  await context.close();
+});
+
+await check('22. Continue editing opens the builder with the draft restored (even one older than the saved template)', async () => {
+  const { page, context } = await dashboardWithDrafts({
+    [DRAFT_KEY(5)]: { savedAt: Date.parse('2020-01-01T00:00:00Z'), form: { config: { layout: 'layout2', show_banner: true }, title: 'My combo v2' } },
+  });
+  await page.getByTestId('combo-drafts').getByRole('button', { name: 'Continue editing' }).click();
+  await page.waitForURL(/\/app\/bundles\/customize\?templateId=5&draft=restore/);
+  await page.waitForFunction(() => (window.__toasts || []).some((t) => /Draft restored/.test(t.message)));
+  assert.equal(await page.getByText('Unsaved changes found').count(), 0, 'restored at once, no banner');
+  await page.getByTestId('combo-draft-note').waitFor(); // the restored work is kept as a draft
+  await page.getByRole('button', { name: 'Save Template' }).first().click();
+  assert.equal(await page.getByRole('dialog').getByRole('textbox').first().inputValue(), 'My combo v2');
+  await context.close();
+});
+
 await browser.close();
 server.close();
 for (const r of results) console.log(r.join('  '));

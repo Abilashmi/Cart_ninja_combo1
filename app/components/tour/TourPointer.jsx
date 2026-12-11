@@ -1,4 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { sidekickSpace } from '../../utils/sidekick-space';
+
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 // One step of a guided tour: dims the page, rings the target element and floats
 // a callout card next to it. Selector-based (the target is found in the DOM,
@@ -10,6 +13,13 @@ import { useEffect, useState } from 'react';
 // eslint-disable-next-line react/prop-types
 export default function TourPointer({ element, stepNumber, totalSteps, title, children, nextLabel = 'Next', onNext, onBack, canGoBack, onSkip, nextDisabled = false, hideNext = false, centered = false }) {
   const [rect, setRect] = useState(null);
+  // The card's real height (its text wraps differently per step), measured after each render.
+  const cardRef = useRef(null);
+  const [cardH, setCardH] = useState(0);
+  useIsoLayoutEffect(() => {
+    const h = cardRef.current ? cardRef.current.offsetHeight : 0;
+    if (h && h !== cardH) setCardH(h);
+  });
 
   useEffect(() => {
     setRect(null);
@@ -35,15 +45,19 @@ export default function TourPointer({ element, stepNumber, totalSteps, title, ch
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const cardWidth = centered ? Math.min(460, vw - 32) : 320;
-  const cardHeight = 170;
   const margin = 16;
+  // The card's bottom never goes into the strip Shopify's Sidekick bar covers; a card taller
+  // than the room left scrolls inside itself.
+  const floor = vh - Math.max(margin, sidekickSpace());
+  const maxCardHeight = Math.max(120, floor - margin);
+  const cardHeight = Math.min(cardH || (centered ? 320 : 170), maxCardHeight);
   let cardTop;
   let cardLeft;
   if (centered) {
-    cardTop = Math.max(margin, (vh - 320) / 2);
+    cardTop = Math.max(margin, Math.min((vh - cardHeight) / 2, floor - cardHeight));
     cardLeft = (vw - cardWidth) / 2;
   } else {
-    const below = vh - rect.bottom;
+    const below = floor - rect.bottom;
     const above = rect.top;
     if (rect.height > vh * 0.6) {
       // A target that fills the screen (a grid of cards): park the callout in the
@@ -51,10 +65,10 @@ export default function TourPointer({ element, stepNumber, totalSteps, title, ch
       cardTop = margin;
       cardLeft = vw - cardWidth - margin;
     } else {
-      if (below >= cardHeight + margin) cardTop = rect.bottom + 12;
+      if (below >= cardHeight + 12) cardTop = rect.bottom + 12;
       else if (above >= cardHeight + margin) cardTop = rect.top - cardHeight - 12;
-      else cardTop = vh - cardHeight - margin;
-      cardTop = Math.max(margin, Math.min(cardTop, vh - cardHeight - margin));
+      else cardTop = floor - cardHeight;
+      cardTop = Math.max(margin, Math.min(cardTop, floor - cardHeight));
       cardLeft = Math.min(Math.max(rect.left, margin), vw - cardWidth - margin);
     }
   }
@@ -74,11 +88,12 @@ export default function TourPointer({ element, stepNumber, totalSteps, title, ch
         />
       )}
       <div
+        ref={cardRef}
         role="dialog"
         aria-label={title}
         data-testid="tour-card"
         style={{
-          position: 'fixed', top: cardTop, left: cardLeft, width: cardWidth, background: '#202223', color: '#fff',
+          position: 'fixed', top: cardTop, left: cardLeft, width: cardWidth, maxHeight: maxCardHeight, overflowY: 'auto', boxSizing: 'border-box', background: '#202223', color: '#fff',
           borderRadius: 12, padding: 16, boxShadow: '0 12px 32px rgba(0,0,0,0.35)', zIndex: 10501,
         }}
       >

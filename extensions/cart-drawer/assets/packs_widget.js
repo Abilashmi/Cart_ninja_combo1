@@ -41,6 +41,9 @@
   var CART_EVENTS = ['cart:item-added', 'cart:updated', 'cart:add', 'cart:refresh', 'on:cart:add', 'shopify:cart:added', 'theme:cart:open', 'cart:open'];
   var HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
   var SVG_NS = 'http://www.w3.org/2000/svg';
+  // A Pack has no tier limit (it used to stop at 6). Up to this many, every design looks as it
+  // always did; past it, the Quantity Rail wraps and the Savings Ladder scrolls sideways.
+  var MANY_TIERS = 6;
   var scriptEl = document.currentScript;
 
   /* i18n-shim:begin (copy of app/i18n/storefront.shared.js I18N_SHIM) */
@@ -407,9 +410,208 @@
     return pct + '%';
   }
 
+  function routeRoot() {
+    return (window.Shopify && window.Shopify.routes && window.Shopify.routes.root) || '/';
+  }
+
   function cartAddUrl() {
-    var base = (window.Shopify && window.Shopify.routes && window.Shopify.routes.root) || '/';
-    return base + 'cart/add.js';
+    return routeRoot() + 'cart/add.js';
+  }
+
+  // ── the theme's own cart after an add ──────────────────────────────────────
+  // With the BRIX Cart Drawer on, its fetch watcher sees the Pack's /cart/add.js and opens
+  // it. With it off (or no BRIX app embed) nothing told the theme's own drawer: the Pack
+  // was in the cart, but the drawer and the cart count showed it only after a reload.
+  // themeCartFor() decides before the add how the theme is told (Dawn and Horizon want
+  // their sections in the add's answer, like their own product forms ask for them);
+  // refreshThemeCart() tells it after:
+  //   dawn     Dawn and Shopify's other free themes (<cart-drawer> / <cart-notification>):
+  //            renderContents() with the sections, so the drawer opens with the Pack in it;
+  //   horizon  Horizon themes: their cart:update event (the cart re-draws, the count goes up,
+  //            the drawer opens when the theme is set to open it on add);
+  //   other    every other theme: the refresh events themes document for apps, the cart
+  //            counters, and, when no drawer is open by then, a tap on the theme's cart icon
+  //            (most themes load the drawer when it opens). A tap no theme script answers is
+  //            cancelled, so the page never leaves for /cart.
+  function brixDrawerOn() {
+    return window.__brixCartDrawerActive === true;
+  }
+
+  function themeCartFor() {
+    if (brixDrawerOn()) return null;
+    var dawn = document.querySelector('cart-notification') || document.querySelector('cart-drawer');
+    if (dawn && typeof dawn.renderContents === 'function' && typeof dawn.getSectionsToRender === 'function') {
+      try {
+        var ids = dawn.getSectionsToRender().map(function (section) { return section && section.id; }).filter(Boolean);
+        if (ids.length) return { kind: 'dawn', el: dawn, sections: ids };
+      } catch (e) { /* not Dawn's API after all: treated like any other theme */ }
+    }
+    var horizonItems = document.querySelectorAll('cart-items-component[data-section-id]');
+    if (horizonItems.length || document.querySelector('cart-drawer-component')) {
+      var sections = Array.prototype.map.call(horizonItems, function (el) { return el.getAttribute('data-section-id'); }).filter(Boolean);
+      return { kind: 'horizon', sections: sections };
+    }
+    return { kind: 'other', sections: [] };
+  }
+
+  // The add's extra fields for the theme: its sections, drawn with the new cart.
+  function themeCartFields(target) {
+    if (!target || !target.sections.length) return null;
+    return { sections: target.sections.join(','), sections_url: window.location.pathname };
+  }
+
+  function fireThemeEvent(name, detail) {
+    try { document.documentElement.dispatchEvent(new CustomEvent(name, { bubbles: true, detail: detail })); } catch (e) { /* a theme listener threw: never block the cart flow */ }
+  }
+
+  // Dawn: renderContents() as its product form calls it (cart-notification shows the line
+  // whose key is on the state, so the first added line's fields go on it), then Dawn's own
+  // cartUpdate message for the rest of the page (quantity limits, the cart page).
+  function renderDawnCart(target, result, sections) {
+    var cart = target.el;
+    var lines = (result && result.items) || [];
+    var state = {};
+    var first = lines[0] || {};
+    for (var key in first) if (Object.prototype.hasOwnProperty.call(first, key)) state[key] = first[key];
+    state.items = lines;
+    state.sections = sections;
+    if (cart.classList.contains('is-empty')) cart.classList.remove('is-empty');
+    if (typeof cart.setActiveElement === 'function') cart.setActiveElement(document.activeElement);
+    cart.renderContents(state);
+    try {
+      /* global publish, PUB_SUB_EVENTS */
+      if (typeof PUB_SUB_EVENTS !== 'undefined' && PUB_SUB_EVENTS && PUB_SUB_EVENTS.cartUpdate && typeof publish === 'function') {
+        publish(PUB_SUB_EVENTS.cartUpdate, { source: 'product-form', productVariantId: first.variant_id, cartData: result });
+      }
+    } catch (e) { /* the drawer is already drawn */ }
+  }
+
+  function sectionsWanted(target, result) {
+    var have = result && result.sections;
+    if (have && target.sections.every(function (id) { return typeof have[id] === 'string'; })) return Promise.resolve(have);
+    // Shopify left them out of the add's answer: ask for them on their own.
+    return fetch(window.location.pathname + '?sections=' + encodeURIComponent(target.sections.join(',')), { headers: { Accept: 'application/json' } })
+      .then(function (response) { return response.ok ? response.json() : null; })
+      .catch(function () { return null; });
+  }
+
+  var THEME_DRAWERS = [
+    'cart-drawer', 'cart-drawer-component', 'side-cart', 'mini-cart', 'sidebar-cart', 'cart-notification',
+    '#CartDrawer', '#mini-cart', '#sidebar-cart', '#side-cart', '#CartSidebar',
+    '[data-cart-drawer]', '.drawer--cart', '.ajax-cart',
+    '[id*="cart-drawer" i]', '[id*="CartDrawer"]', '[id*="cart-sidebar" i]', '[class*="cart-drawer"]', '[class*="mini-cart"]', '[class*="minicart"]',
+    '[class*="cart-sidebar"]', '[class*="side-cart"]', '[class*="sidecart"]',
+  ].join(',');
+  var NOT_THEME_UI = '#cc-root, #cc-overlay, [data-cart-ninja-drawer], [data-brix-cod-sheet], [data-brix-cod-drawer], [data-brix-packs-root], .brix-packs-widget';
+  var PAGE_SHELL = /^(HTML|BODY|MAIN)$/;
+
+  // A theme cart drawer is open: something of it is on the screen where drawers sit (right
+  // or left edge, or a bottom sheet). Hidden drawers (visibility, pointer-events: none, parked
+  // off the edge) are never hit. Wrappers taller than the window (page wrappers whose class
+  // happens to say "side-cart") don't count.
+  function themeDrawerShown() {
+    var w = window.innerWidth;
+    var h = window.innerHeight;
+    var points = [[w - 24, h / 2], [24, h / 2], [w / 2, h - 24]];
+    for (var i = 0; i < points.length; i += 1) {
+      var hit = document.elementFromPoint(points[i][0], points[i][1]);
+      var node = hit && hit.closest ? hit.closest(THEME_DRAWERS) : null;
+      while (node && !PAGE_SHELL.test(node.tagName)) {
+        if (!node.closest(NOT_THEME_UI) && node.getBoundingClientRect().height <= h + 2) return true;
+        node = node.parentElement && node.parentElement.closest(THEME_DRAWERS);
+      }
+    }
+    return false;
+  }
+
+  // The theme's cart icon, most specific first; a plain /cart link only outside any drawer
+  // (its "View cart" link) and the footer.
+  var CART_ICONS = [
+    '#cart-icon-bubble', '.header__icon--cart', '[data-testid="cart-drawer-trigger"]', '[aria-controls="CartDrawer"]', '[aria-controls="cart-drawer"]',
+    '[aria-controls="mini-cart"]', '[aria-controls="sidebar-cart"]', '[data-action="open-mini-cart"]', '[data-action="open-cart"]', '[data-action="toggle-cart"]',
+    '[data-drawer-trigger="cart-drawer"]', '[data-cart-drawer-toggle]', '[data-cart-toggle]', '[data-ajax-cart-trigger]', '.js-drawer-open-cart',
+    '.site-header__cart', '.site-header__cart-toggle', '.site-nav__link--cart', '.header__cart-toggle', '.header-cart__link', '.header__cart__link',
+    '.cart-link', '.toggle-cart', 'a[href="/cart"]', 'a[href$="/cart"]',
+  ];
+  function shown(el) {
+    if (!el.getClientRects().length) return false;
+    var style = window.getComputedStyle(el);
+    return style.visibility !== 'hidden' && style.display !== 'none';
+  }
+  function themeCartIcon() {
+    for (var i = 0; i < CART_ICONS.length; i += 1) {
+      var plainLink = CART_ICONS[i].indexOf('a[href') === 0;
+      var nodes = document.querySelectorAll(CART_ICONS[i]);
+      for (var j = 0; j < nodes.length; j += 1) {
+        var el = nodes[j];
+        if (el.closest(NOT_THEME_UI) || el.closest('footer') || !shown(el)) continue;
+        if (plainLink && el.parentElement && el.parentElement.closest(THEME_DRAWERS)) continue;
+        return el;
+      }
+    }
+    return null;
+  }
+
+  // Taps the icon for the theme's own handler. Our window listener runs after the theme's
+  // (they sit on the icon or the document): a tap nobody answered is cancelled, so a plain
+  // /cart link (a theme with a cart page, not a drawer) never takes the shopper away.
+  function tapThemeCartIcon(icon) {
+    function guard(event) {
+      if (event.target === icon || icon.contains(event.target)) { if (!event.defaultPrevented) event.preventDefault(); }
+    }
+    window.addEventListener('click', guard);
+    try { icon.click(); } catch (e) { /* the theme's handler threw */ }
+    window.removeEventListener('click', guard);
+  }
+
+  var THEME_COUNTS = '[data-cart-count],.cartCount,.cart-count,.cart-count-bubble span,#CartCount,.header__cart-count,.site-header__cart-count span,.cart-item-count,#cart-count,[data-header-cart-count],.nav-cart-count,.cart-link__count,.cart-link__bubble-num,.header-cart-count,.cart__count';
+  function syncThemeCartCount(count) {
+    var nodes = document.querySelectorAll(THEME_COUNTS);
+    for (var i = 0; i < nodes.length; i += 1) {
+      var el = nodes[i];
+      if (el.closest(NOT_THEME_UI) || el.children.length) continue;
+      if (/^\s*\(?\s*\d*\s*\)?\s*$/.test(el.textContent)) el.textContent = /\d/.test(el.textContent) ? el.textContent.replace(/\d+/, String(count)) : String(count);
+      if (el.hasAttribute('data-cart-count') && /^\d*$/.test(el.getAttribute('data-cart-count'))) el.setAttribute('data-cart-count', String(count));
+    }
+  }
+
+  function refreshOtherThemeCart(result) {
+    var lines = (result && result.items) || [];
+    // What other themes listen for: Archetype (Impulse, Motion), Clean Canvas (Symmetry,
+    // Showcase, Canopy), Maestrooo (Prestige, Focal, Impact: cart:refresh, already sent by
+    // notifyCartUpdated) and Groupthought (Pipeline) refresh their drawers on these.
+    fireThemeEvent('ajaxProduct:added', { product: lines[0] || null });
+    ['cart:build', 'dispatch:cart-drawer:refresh', 'theme:cart:refresh', 'theme:cart:reload'].forEach(function (name) { fireThemeEvent(name, { source: 'brix-packs' }); });
+    fetch(routeRoot() + 'cart.js', { headers: { Accept: 'application/json' } })
+      .then(function (response) { return response.ok ? response.json() : null; })
+      .then(function (cart) { if (cart && typeof cart.item_count === 'number') syncThemeCartCount(cart.item_count); })
+      .catch(function () { /* the count catches up on the next page */ });
+    setTimeout(function () {
+      if (themeDrawerShown()) return; // the theme opened its drawer on one of the events
+      var icon = themeCartIcon();
+      if (icon) tapThemeCartIcon(icon);
+    }, 450);
+  }
+
+  function refreshThemeCart(target, result, units, productId) {
+    if (!target) return;
+    if (target.kind === 'dawn') {
+      sectionsWanted(target, result).then(function (sections) {
+        if (!sections) { refreshOtherThemeCart(result); return; }
+        try { renderDawnCart(target, result, sections); } catch (e) { refreshOtherThemeCart(result); }
+      });
+      return;
+    }
+    if (target.kind === 'horizon') {
+      var lines = (result && result.items) || [];
+      fireThemeEvent('cart:update', {
+        resource: {},
+        sourceId: String(lines[0] ? lines[0].variant_id : ''),
+        data: { source: 'product-form-component', itemCount: units, productId: productId ? String(productId) : '', sections: (result && result.sections) || undefined },
+      });
+      return;
+    }
+    refreshOtherThemeCart(result);
   }
 
   function token() {
@@ -1066,6 +1268,8 @@
     '.brix-packs-rail small{font-size:11px;white-space:nowrap}',
     '.brix-packs-rail button[aria-checked="true"] small{color:var(--brix-packs-discount);font-weight:600}',
     '.brix-packs-rail .brix-packs-badge{position:absolute;top:-10px;left:50%;transform:translateX(-50%);max-width:calc(100% + 8px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--brix-packs-badge-size,9px)}',
+    /* More than 6 tiers: rows of segments; the row gap leaves room for the badges above them. */
+    '.brix-packs-rail[data-many="1"]{grid-auto-flow:row;grid-template-columns:repeat(auto-fit,minmax(68px,1fr));grid-auto-columns:auto;row-gap:16px}',
     '.brix-packs-railprice{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;margin-top:14px;color:var(--brix-packs-price)}',
     '.brix-packs-railprice strong{font-size:calc(var(--brix-packs-priceSize) + 6px);font-weight:var(--brix-packs-price-weight,700);line-height:1.1}',
     '.brix-packs-railprice .brix-packs-each{flex-basis:100%;font-size:12px;opacity:.7}',
@@ -1123,6 +1327,8 @@
     '.brix-packs-widget[data-layout="offer_rows"] .brix-packs-promo{opacity:1;font-weight:600}',
     /* ── Savings Ladder. */
     '.brix-packs-ladder{position:relative;margin-top:14px;padding:0 12px}',
+    /* More than 6 steps: the ladder keeps 52px a step and scrolls sideways. */
+    '.brix-packs-ladder-scroll{overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:thin;padding:0 4px 6px}',
     '.brix-packs-ladder-track{position:absolute;left:24px;right:24px;top:12px;height:2px;background:var(--brix-packs-border)}',
     '.brix-packs-ladder-track span{position:absolute;left:0;top:0;bottom:0;background:var(--brix-packs-primary);transition:width .3s}',
     '.brix-packs-ladder-nodes{position:relative;display:flex;justify-content:space-between;margin:0;padding:0;list-style:none}',
@@ -1987,7 +2193,8 @@
     function renderRail(pack, tier, ctx) {
       var m = model(pack);
       var nodes = [];
-      var bar = el('div', { class: 'brix-packs-rail', role: 'radiogroup', 'aria-label': ctx.label });
+      // More tiers than fit one row (Packs used to stop at 6): the rail wraps onto more rows.
+      var bar = el('div', { class: 'brix-packs-rail', role: 'radiogroup', 'aria-label': ctx.label, 'data-many': pack.tiers.length > MANY_TIERS ? '1' : null });
       pack.tiers.forEach(function (t, index) {
         var shown = ctx.shown(t, index);
         var pct = percentOf(shown);
@@ -2145,7 +2352,10 @@
       var tiers = pack.tiers.filter(function (t) { return !tierDisabled(pack, t); });
       var hits = tiers.filter(function (t) { return count >= Number(t.quantity); }).length;
       var fill = tiers.length > 1 && hits > 0 ? ((hits - 1) / (tiers.length - 1)) * 100 : 0;
-      nodes.push(el('div', { class: 'brix-packs-ladder', 'aria-hidden': 'true' }, [
+      // More steps than fit the width (Packs used to stop at 6): each step keeps its room and
+      // the ladder scrolls sideways instead of squeezing the labels together.
+      var many = tiers.length > MANY_TIERS;
+      var ladder = el('div', { class: 'brix-packs-ladder', 'aria-hidden': 'true', style: many ? 'min-width:' + (tiers.length * 52) + 'px' : null }, [
         el('div', { class: 'brix-packs-ladder-track' }, [el('span', { style: 'width:' + fill + '%' })]),
         el('ol', { class: 'brix-packs-ladder-nodes' }, tiers.map(function (t) {
           var pct = percentOf(ctx.shown(t, -1));
@@ -2154,7 +2364,8 @@
             el('small', { text: pct ? '\u2212' + pct + '%' : bxT('storefront.packs.full_price', 'Full price') }),
           ]);
         })),
-      ]));
+      ]);
+      nodes.push(many ? el('div', { class: 'brix-packs-ladder-scroll' }, [ladder]) : ladder);
       var next = null;
       tiers.forEach(function (t) { if (!next && Number(t.quantity) > count) next = t; });
       var nudge;
@@ -2739,10 +2950,10 @@
 
     // ── cart ─────────────────────────────────────────────────────────────────
 
+    // From <html>, bubbling: listeners on <html> (Maestrooo themes' cart:refresh), the
+    // document and the window each get it once.
     function notifyCartUpdated(detail) {
-      CART_EVENTS.forEach(function (name) {
-        try { document.dispatchEvent(new CustomEvent(name, { detail: detail })); window.dispatchEvent(new CustomEvent(name, { detail: detail })); } catch (e) { /* a theme listener threw \u2014 never block the cart flow */ }
-      });
+      CART_EVENTS.forEach(function (name) { fireThemeEvent(name, detail); });
     }
 
     // One line per real variant with the number of units picked for it (e.g.
@@ -2798,8 +3009,11 @@
         });
     }
 
-    function addItems(items) {
-      return fetch(cartAddUrl(), { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ items: items }) })
+    // extra: the theme's sections to draw with the new cart (themeCartFields), or null.
+    function addItems(items, extra) {
+      var body = { items: items };
+      if (extra) for (var key in extra) if (Object.prototype.hasOwnProperty.call(extra, key)) body[key] = extra[key];
+      return fetch(cartAddUrl(), { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) })
         .then(function (response) {
           return response.json().catch(function () { return null; }).then(function (body) {
             if (!response.ok) throw new Error(cartErrorMessage(response, body));
@@ -2830,7 +3044,9 @@
       state.busy = buyNow ? 'buy' : 'add';
       state.message = null;
       render();
-      var request = buyNow ? buyNowCart(lines) : addItems(lines);
+      // The theme's own drawer (the BRIX drawer is off): see themeCartFor.
+      var themeCart = buyNow ? null : themeCartFor();
+      var request = buyNow ? buyNowCart(lines) : addItems(lines, themeCartFields(themeCart));
       request
         .then(function (result) {
           var detail = { packId: pack.id, quantity: tier.quantity, items: buyNow ? lines : result && result.items, buyNow: Boolean(buyNow) };
@@ -2838,6 +3054,8 @@
           if (buyNow) { state.redirecting = true; window.location.assign(result); return; }
           state.message = { type: 'success', text: bxT('storefront.packs.added_to_cart', 'Added to your cart.') };
           notifyCartUpdated(detail);
+          var units = lines.reduce(function (sum, line) { return sum + line.quantity; }, 0);
+          try { refreshThemeCart(themeCart, result, units, pack.productId); } catch (e) { /* the Pack is in the cart either way */ }
         })
         .catch(function (error) {
           state.message = { type: 'error', text: error && error.message && error.message.indexOf('Failed to fetch') < 0 ? error.message : bxT('storefront.packs.offline', 'Could not reach the store. Check your connection and try again.') };

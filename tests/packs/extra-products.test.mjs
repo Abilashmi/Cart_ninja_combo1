@@ -143,3 +143,26 @@ test('fitPacksConfig: leaves a small config alone; over the limit it drops only 
   // what stays is untouched
   for (const id of Object.keys(fit.config.packs)) assert.deepEqual(fit.config.packs[id], big.packs[id]);
 });
+
+test('fitPacksConfig: Packs have no tier limit, but many tiers never push the config past the limit', () => {
+  const tiers = (n) => Array.from({ length: n }, (_, i) => ({ quantity: i + 1, discountType: 'percentage', discountValue: Math.min(90, i + 1) }));
+  const bytes = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
+  // One Pack with 40 tiers fits and goes to checkout exactly as built.
+  const forty = buildFunctionConfig([pack({ id: 5, extraProducts: [], tiers: tiers(40) })], 'INR');
+  const one = fitPacksConfig(forty);
+  assert.equal(one.skipped.length, 0);
+  assert.equal(one.config.packs['5'].tiers.length, 40);
+
+  // Three Packs with 100 tiers each can't all fit: some are left out (not offered), never an
+  // oversized config (Shopify would drop it and every Pack would lose its discount).
+  const six = pack({ id: 1, extraProducts: [], tiers: tiers(6) });
+  const huge = [2, 3, 4].map((id) => pack({ id, extraProducts: [], tiers: tiers(100) }));
+  const big = buildFunctionConfig([six, ...huge], 'INR');
+  assert.ok(bytes(big) > PACKS_CONFIG_BYTE_LIMIT);
+  const fit = fitPacksConfig(big);
+  assert.ok(fit.skipped.length >= 1, 'something had to go');
+  assert.ok(bytes(fit.config) <= PACKS_CONFIG_BYTE_LIMIT);
+  // A Pack within the old 6 tiers is always kept, as before.
+  assert.ok('1' in fit.config.packs && !fit.skipped.includes('1'));
+  for (const id of Object.keys(fit.config.packs)) assert.deepEqual(fit.config.packs[id], big.packs[id]);
+});

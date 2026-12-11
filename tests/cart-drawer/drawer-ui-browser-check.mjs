@@ -890,6 +890,100 @@ for (const width of [1280, 390]) {
   }
 }
 
+/* Progress mode "By item count": the message names items and milestones read "N items";
+   a milestone edited in the Cart Editor wins over the stale minValue older saves kept
+   (₹799 used to show as "799 items"). */
+{
+  const counted = {
+    mode: 'count', position: 'top', showWhenEmpty: true,
+    tiers: [
+      { id: 'c1', minimumSpend: 2, minValue: 799, title: 'Free shipping' },
+      { id: 'c2', minimumSpend: 3, minValue: 1500, title: 'Free gift' },
+    ],
+  };
+  const cfg = { ...config(), data: { ...config().data, banner_enabled: 0, progress_status: 1, progress_data: JSON.stringify(counted) } };
+  const page = await open({ width: 1280, cart: [CART[0]], cfg });
+  const t = await page.evaluate(() => document.querySelector('#cc-drawer .cc-progress-section')?.innerText || '');
+  check('item count: the message names items ("1 item away")', t.includes("You're 1 item away from unlocking Free shipping!"), JSON.stringify(t));
+  check('item count: milestones read "2 items" / "3 items", not the stale 799 / 1500', t.includes('2 items') && t.includes('3 items') && !/799|1500/.test(t), JSON.stringify(t));
+  await page.screenshot({ path: path.join(shotDir, 'progress-item-count.png') });
+  allErrors.push(...page.errors);
+  await page.context().close();
+}
+
+/* Milestone layout (Cart Editor → Progress Bar): one-line texts, first at the
+   start, equal spacing, the % icon and an icon picture from a link. */
+{
+  IMAGES['/ms-icon.svg'] = svg(40, 40, '#f97316', '');
+  const ladder = (extra = {}) => ({
+    mode: 'amount', position: 'top', showWhenEmpty: true,
+    tiers: [
+      { id: 'm1', minimumSpend: 799, title: 'Free shipping on your order', icon: 'percent' },
+      { id: 'm2', minimumSpend: 1000, title: 'Extra 5% off everything', icon: 'gift', iconImage: 'https://img.test/ms-icon.svg' },
+      { id: 'm3', minimumSpend: 1300, title: 'Free mystery gift inside', icon: 'star' },
+      { id: 'm4', minimumSpend: 12000, title: 'VIP club membership', icon: 'trophy', iconImage: 'javascript:alert(1)' },
+    ],
+    ...extra,
+  });
+  const cfgWith = (pb) => ({ ...config(), data: { ...config().data, banner_enabled: 0, progress_status: 1, progress_data: JSON.stringify(pb) } });
+  const read = (page) => page.evaluate(() => {
+    const track = document.querySelector('#cc-drawer .cc-ms-track');
+    const box = track.closest('.cc-progress-section').getBoundingClientRect();
+    const tr = track.getBoundingClientRect();
+    const nodes = [...track.children].filter((el) => el.querySelector('.cc-ms-label'));
+    const labels = nodes.map((n) => {
+      const label = n.querySelector('.cc-ms-label');
+      const text = label.lastElementChild;
+      const lr = label.getBoundingClientRect();
+      const tRect = text.getBoundingClientRect();
+      const lh = parseFloat(getComputedStyle(text).lineHeight) || 10.4;
+      return { left: lr.left, right: lr.right, lines: Math.round(tRect.height / lh), size: parseFloat(getComputedStyle(text).fontSize), center: (n.getBoundingClientRect().left + n.getBoundingClientRect().right) / 2 };
+    });
+    const circles = nodes.map((n) => n.firstElementChild);
+    return {
+      oneLineClass: track.classList.contains('cc-ms-track--line'),
+      box: { left: box.left, right: box.right },
+      trackLeft: tr.left,
+      labels,
+      icons: circles.map((c) => (c.querySelector('img') ? 'img:' + c.querySelector('img').getAttribute('src') : (c.querySelector('svg path[fill-rule="evenodd"]') && c.innerHTML.includes('M6 3a3 3') ? 'percent' : 'svg'))),
+    };
+  });
+  for (const width of [1280, 390]) {
+    const page = await open({ width, cart: [CART[0]], cfg: cfgWith(ladder({ labelOneLine: true, firstAtStart: true })) });
+    const v = await read(page);
+    await page.screenshot({ path: path.join(shotDir, `milestones-one-line-${width}.png`) });
+    const apart = v.labels.every((l, i) => i === 0 || l.left >= v.labels[i - 1].right + 5);
+    const inside = v.labels.every((l) => l.left >= v.box.left + 1 && l.right <= v.box.right - 1);
+    check(`milestones ${width}px: one-line texts stay on one line`, v.oneLineClass && v.labels.every((l) => l.lines === 1), JSON.stringify(v.labels.map((l) => l.lines)));
+    check(`milestones ${width}px: one-line texts don't run into each other and stay inside`, apart && inside, JSON.stringify({ labels: v.labels.map((l) => [Math.round(l.left), Math.round(l.right)]), box: v.box }));
+    const sizes = v.labels.map((l) => l.size);
+    check(`milestones ${width}px: long texts get a little smaller to fit side by side, never under 6px`, sizes.every((x) => x >= 6 && x < 8 && x === sizes[0]), JSON.stringify(sizes));
+    check(`milestones ${width}px: the first milestone sits at the start of the bar`, Math.abs(v.labels[0].center - v.trackLeft) < 0.04 * (v.box.right - v.box.left), JSON.stringify({ first: v.labels[0].center, track: v.trackLeft }));
+    check(`milestones ${width}px: % icon, the picture link as the icon, a bad link falls back to the icon`,
+      v.icons[0] === 'percent' && v.icons[1] === 'img:https://img.test/ms-icon.svg' && v.icons[3] === 'svg', JSON.stringify(v.icons));
+    allErrors.push(...page.errors);
+    await page.context().close();
+  }
+  {
+    const short = ladder({ labelOneLine: true });
+    short.tiers = short.tiers.map((t, i) => ({ ...t, title: ['Free ship', '5% off', 'Gift', 'VIP'][i] }));
+    const page = await open({ width: 390, cart: [CART[0]], cfg: cfgWith(short) });
+    const v = await read(page);
+    check('milestones: short one-line texts keep their 8px size', v.labels.every((l) => l.size === 8 && l.lines === 1), JSON.stringify(v.labels.map((l) => l.size)));
+    allErrors.push(...page.errors);
+    await page.context().close();
+  }
+  {
+    const page = await open({ width: 1280, cart: [CART[0]], cfg: cfgWith(ladder({ spacing: 'even' })) });
+    const v = await read(page);
+    const gaps = v.labels.slice(1).map((l, i) => l.center - v.labels[i].center);
+    check('milestones: equal spacing puts the same room between milestones', gaps.every((g) => Math.abs(g - gaps[0]) < 1.5), JSON.stringify(gaps));
+    check('milestones: texts still wrap when "one line" is off', !v.oneLineClass && v.labels.some((l) => l.lines > 1), JSON.stringify(v.labels.map((l) => l.lines)));
+    allErrors.push(...page.errors);
+    await page.context().close();
+  }
+}
+
 check('no page errors', allErrors.length === 0, allErrors.slice(0, 3).join(' | '));
 await browser.close();
 const failed = results.filter((r) => !r.ok);

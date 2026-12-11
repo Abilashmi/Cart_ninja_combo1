@@ -1,4 +1,4 @@
-const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/index-DQ-S4hZr.js","assets/index-Dkp5DWBQ.js","assets/index-DjYGdUn3.js"])))=>i.map(i=>d[i]);
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/index-DJEcDR5v.js","assets/index-Dkp5DWBQ.js","assets/index-DjYGdUn3.js"])))=>i.map(i=>d[i]);
 function _mergeNamespaces(n, m) {
   for (var i = 0; i < m.length; i++) {
     const e = m[i];
@@ -26422,18 +26422,63 @@ function SaveBar({ open, children, ...rest }) {
   }, [open]);
   return reactExports.createElement("ui-save-bar", { ...rest, ref }, children);
 }
-const PRICE_TAG = /\{\{?\s*(price|cod_fee|cod_price|prepaid_price|saving)\s*\}?\}/g;
+function partialCodTagAmount(settings, price, codFee, products = null) {
+  const p = Number(price);
+  if (price == null || !Number.isFinite(p)) return null;
+  const s = settings && typeof settings === "object" ? settings : {};
+  const fee = Number(codFee) || 0;
+  const ship = s.shippingMode !== "advanced" && Number(s.shippingFee) > 0 && !(Number(s.freeShippingAbove) > 0 && p >= Number(s.freeShippingAbove)) ? Number(s.shippingFee) : 0;
+  const total = Math.round((p + fee + ship) * 100) / 100;
+  const split = partialCodSplit(s.partialCod, total, Math.round((fee + ship) * 100) / 100, products);
+  return split ? split.advance : total;
+}
+const numericId = (value) => {
+  const m = /(\d{1,20})$/.exec(String(value ?? ""));
+  return m ? m[1] : "";
+};
+function partialRuleAdvance(config2, total, products) {
+  const rules = Array.isArray(config2 == null ? void 0 : config2.rules) ? config2.rules : [];
+  const list = (Array.isArray(products) ? products : []).map((p) => p && typeof p === "object" ? p : { id: p });
+  let top = 0;
+  for (const rule of rules) {
+    const ids = new Set((rule.products || []).map((x) => numericId((x == null ? void 0 : x.id) ?? x)).filter(Boolean));
+    const cols = new Set((rule.collections || []).map((x) => numericId((x == null ? void 0 : x.id) ?? x)).filter(Boolean));
+    const hit = list.some((p) => numericId(p.id) && ids.has(numericId(p.id)) || (p.collections || []).some((c) => cols.has(numericId(c))));
+    if (!hit) continue;
+    top = Math.max(top, rule.type === "percent" ? Number(total) * Number(rule.value) / 100 : Number(rule.value));
+  }
+  return top;
+}
+function partialCodSplit(config2, total, charges = 0, products = null) {
+  const cfg = config2 && typeof config2 === "object" ? config2 : null;
+  const t = Number(total);
+  if (!cfg || !cfg.enabled || !Number.isFinite(t) || t <= 0) return null;
+  if (Number(cfg.minOrder) > 0 && t < Number(cfg.minOrder)) return null;
+  if (Number(cfg.maxOrder) > 0 && t > Number(cfg.maxOrder)) return null;
+  const row = (cfg.ranges || []).find((r) => t >= Number(r.from) && !(Number(r.to) > 0 && t >= Number(r.to)));
+  const base = row ? row.type === "percent" ? t * Number(row.value) / 100 : Number(row.value) : cfg.mode === "percent" ? t * Number(cfg.percent) / 100 : cfg.mode === "charges" ? Number(charges) : Number(cfg.amount);
+  const raw = Math.max(Number.isFinite(base) ? base : 0, partialRuleAdvance(cfg, t, products));
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+  const advance = Math.max(1, Math.ceil(raw - 1e-9));
+  if (advance >= t) return null;
+  return { advance, balance: Math.round((t - advance) * 100) / 100 };
+}
+const PRICE_TAG = /\{\{?\s*(price|cod_fee|cod_price|prepaid_price|saving|partial_cod_amount)\s*\}?\}/g;
+function hasPriceTags(template) {
+  return new RegExp(PRICE_TAG.source).test(String(template || ""));
+}
 function fillPriceTags(template, values2, format) {
   return String(template || "").replace(PRICE_TAG, (all, key) => {
     const n = values2 == null ? void 0 : values2[key];
     return n == null || !Number.isFinite(Number(n)) ? "" : format(Number(n));
   }).replace(/\s+/g, " ").trim();
 }
-function codPriceValues(price, codFee) {
+function codPriceValues(price, codFee, settings = null) {
   if (price == null || !Number.isFinite(Number(price))) return { cod_fee: codFee };
   const p = Number(price);
   const fee = Number(codFee) || 0;
-  return { price: p, cod_fee: fee, cod_price: Math.round((p + fee) * 100) / 100 };
+  const codPrice = Math.round((p + fee) * 100) / 100;
+  return { price: p, cod_fee: fee, cod_price: codPrice, partial_cod_amount: settings ? partialCodTagAmount(settings, p, fee) : codPrice };
 }
 const COD_LOGO_MAX_CHARS = 4e4;
 const LOGO_URL_RE = /^https:\/\/[^\s"'<>()\\]{1,500}$/;
@@ -26852,9 +26897,15 @@ const CdoPreviewBar = ({
                                         const placement = codShown ? cod.placement || "below" : "below";
                                         const codText = cod ? fillPriceTags(
                                           cod.look ? cod.look.text || "Cash on Delivery" : cod.text || config2.cod_btn_text || "Cash on Delivery",
-                                          codPriceValues(finalPrice, cod.codFee || 0),
+                                          // No prepaid offer in the builder: {prepaid_price} = the price.
+                                          { ...codPriceValues(finalPrice, cod.codFee || 0), prepaid_price: finalPrice },
                                           (n) => `${currencySymbol}${Number.isInteger(n) ? n : n.toFixed(2)}`
                                         ) : "";
+                                        const checkoutLabel = hasPriceTags(config2.preview_checkout_btn_text) ? fillPriceTags(
+                                          config2.preview_checkout_btn_text,
+                                          finalPrice > 0 ? { price: finalPrice, prepaid_price: finalPrice } : {},
+                                          (n) => `${currencySymbol}${Number.isInteger(n) ? n : n.toFixed(2)}`
+                                        ) : config2.preview_checkout_btn_text || "Checkout";
                                         const checkoutBtn = config2.show_preview_checkout_btn !== false && !(codShown && placement === "replace") && /* @__PURE__ */ jsxRuntimeExports.jsx(
                                           "button",
                                           {
@@ -26875,7 +26926,7 @@ const CdoPreviewBar = ({
                                               opacity: loading || !canOpenDrawer ? 0.6 : 1
                                             },
                                             disabled: loading || !canOpenDrawer,
-                                            children: config2.preview_checkout_btn_text || "Checkout"
+                                            children: checkoutLabel
                                           }
                                         );
                                         const codBtn = codShown && /* @__PURE__ */ jsxRuntimeExports.jsx(
@@ -27165,713 +27216,6 @@ function SectionCardComponent({ title, expanded, onToggle, badge, children }) {
   ] });
 }
 const SectionCard = reactExports.memo(SectionCardComponent);
-function getCurrencySymbol(currencyCode = "USD") {
-  const symbolMap = {
-    USD: "$",
-    EUR: "€",
-    GBP: "£",
-    JPY: "¥",
-    INR: "₹",
-    AUD: "A$",
-    CAD: "C$",
-    CHF: "CHF",
-    CNY: "¥",
-    SEK: "kr",
-    NZD: "NZ$",
-    MXN: "$",
-    SGD: "S$",
-    HKD: "HK$",
-    NOK: "kr",
-    KRW: "₩",
-    TRY: "₺",
-    RUB: "₽",
-    BRL: "R$",
-    ZAR: "R",
-    THB: "฿",
-    MYR: "RM",
-    PHP: "₱",
-    IDR: "Rp",
-    VND: "₫",
-    KES: "KSh",
-    NGN: "₦",
-    PKR: "₨",
-    BDT: "৳",
-    AED: "د.إ",
-    SAR: "﷼",
-    QAR: "﷼"
-  };
-  return symbolMap[currencyCode] || currencyCode;
-}
-function formatAmount$1(value, currencySymbol = "$", currencyCode = "USD", locale = "en-US") {
-  const amount = parseFloat(value) || 0;
-  const localeMap = {
-    USD: "en-US",
-    EUR: "en-EN",
-    GBP: "en-GB",
-    INR: "en-IN",
-    JPY: "ja-JP",
-    AUD: "en-AU",
-    CAD: "en-CA",
-    CHF: "de-CH",
-    CNY: "zh-CN",
-    KRW: "ko-KR",
-    THB: "th-TH"
-  };
-  const effectiveLocale = localeMap[currencyCode] || locale;
-  if (currencyCode === "JPY" || currencyCode === "KRW") {
-    return `${currencySymbol}${amount.toLocaleString(effectiveLocale, {
-      minimumFractionDigits: 0,
-      maximumFractionDigits: 0
-    })}`;
-  }
-  return `${currencySymbol}${amount.toLocaleString(effectiveLocale, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2
-  })}`;
-}
-const AMBIGUOUS_DOLLAR_CURRENCIES = /* @__PURE__ */ new Set(["AUD", "CAD", "NZD", "SGD", "HKD"]);
-function formatMoney$1(value, { currencyCode = "USD", locale } = {}) {
-  const amount = parseFloat(value) || 0;
-  const effectiveLocale = locale || getLocaleForCurrency(currencyCode);
-  const formatLocale = AMBIGUOUS_DOLLAR_CURRENCIES.has(currencyCode) ? "en" : effectiveLocale;
-  try {
-    return new Intl.NumberFormat(formatLocale, {
-      style: "currency",
-      currency: currencyCode
-    }).format(amount);
-  } catch (error) {
-    console.error("[Currency] formatMoney: Intl.NumberFormat failed, falling back:", error.message);
-    return formatAmount$1(amount, getCurrencySymbol(currencyCode), currencyCode, effectiveLocale);
-  }
-}
-function getLocaleForCurrency(currencyCode) {
-  const localeMap = {
-    USD: "en-US",
-    EUR: "en-EN",
-    GBP: "en-GB",
-    INR: "en-IN",
-    JPY: "ja-JP",
-    AUD: "en-AU",
-    CAD: "en-CA",
-    CHF: "de-CH",
-    CNY: "zh-CN",
-    KRW: "ko-KR",
-    THB: "th-TH",
-    BRL: "pt-BR",
-    MXN: "es-MX",
-    ZAR: "en-ZA"
-  };
-  return localeMap[currencyCode] || "en-US";
-}
-const DEFAULTS$1 = { symbol: "$", code: "USD", locale: "en-US" };
-const CurrencyContext = React.createContext({
-  ...DEFAULTS$1,
-  formatMoney: (amount) => formatMoney$1(amount, { currencyCode: DEFAULTS$1.code, locale: DEFAULTS$1.locale })
-});
-const useCurrency = () => {
-  const context = React.useContext(CurrencyContext);
-  if (!context) {
-    console.warn("[Currency] useCurrency called outside of CurrencyProvider, using defaults");
-    return { ...DEFAULTS$1, formatMoney: (amount) => formatMoney$1(amount, { currencyCode: DEFAULTS$1.code, locale: DEFAULTS$1.locale }) };
-  }
-  return context;
-};
-function CloseGlyph() {
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs("svg", { width: "1em", height: "1em", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "3", strokeLinecap: "round", style: { display: "inline-block", verticalAlign: "-0.125em" }, children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsx("line", { x1: "5", y1: "5", x2: "19", y2: "19" }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx("line", { x1: "19", y1: "5", x2: "5", y2: "19" })
-  ] });
-}
-function GeneralSectionComponent({
-  config: config2,
-  collections,
-  updateConfig,
-  expanded,
-  onToggle,
-  stepErrors,
-  maxProductsError,
-  stepFieldAiLoading,
-  generateStepFieldSuggestion
-}) {
-  const { formatMoney: formatMoney2 } = useCurrency();
-  const layout = config2.layout;
-  if (layout === "layout1") {
-    const numSteps = Number(config2.max_selections || 1);
-    const addStep = () => updateConfig("max_selections", numSteps + 1);
-    const removeStep = (step) => {
-      updateConfig("max_selections", Math.max(1, numSteps - 1));
-      updateConfig(`step_${step}_collection`, "");
-      updateConfig(`step_${step}_title`, "");
-      updateConfig(`step_${step}_subtitle`, "");
-      updateConfig(`step_${step}_limit`, "");
-    };
-    return /* @__PURE__ */ jsxRuntimeExports.jsx(
-      SectionCard,
-      {
-        title: "Steps & Collections",
-        expanded,
-        onToggle,
-        badge: `${numSteps} ${numSteps === 1 ? "collection" : "collections"}`,
-        children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-bundle-rule-box", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "bodyMd", as: "p", fontWeight: "bold", children: "Bundle Rule" }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx(
-              TextField$1,
-              {
-                label: "Total Products Customer Can Add",
-                type: "number",
-                value: String(config2.max_products || 5),
-                onChange: (v) => {
-                  updateConfig("max_products", Math.max(1, Number(v)));
-                },
-                autoComplete: "off",
-                error: maxProductsError,
-                helpText: "Maximum total products across all collections."
-              }
-            )
-          ] }),
-          [...Array(numSteps)].map((_, index) => {
-            const step = index + 1;
-            return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-step-block", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }, children: [
-                /* @__PURE__ */ jsxRuntimeExports.jsxs(Text, { variant: "bodyMd", as: "p", fontWeight: "bold", children: [
-                  "Collection ",
-                  step
-                ] }),
-                numSteps > 1 && /* @__PURE__ */ jsxRuntimeExports.jsxs(
-                  "button",
-                  {
-                    type: "button",
-                    onClick: () => removeStep(step),
-                    style: { background: "none", border: "none", cursor: "pointer", color: "#d72c0d", fontSize: 13, fontWeight: 600, padding: "2px 6px" },
-                    children: [
-                      /* @__PURE__ */ jsxRuntimeExports.jsx(CloseGlyph, {}),
-                      " Remove"
-                    ]
-                  }
-                )
-              ] }),
-              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-step-fields", children: [
-                /* @__PURE__ */ jsxRuntimeExports.jsx(
-                  TextField$1,
-                  {
-                    label: "Title",
-                    value: config2[`step_${step}_title`] || "",
-                    onChange: (v) => updateConfig(`step_${step}_title`, v),
-                    autoComplete: "off",
-                    placeholder: `e.g. ${step === 1 ? "Cleanser" : step === 2 ? "Toner" : "Product"}`,
-                    connectedRight: /* @__PURE__ */ jsxRuntimeExports.jsx(Tooltip, { content: "Generate text", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
-                      Button,
-                      {
-                        size: "slim",
-                        variant: "secondary",
-                        icon: SvgMagicIcon,
-                        accessibilityLabel: "Generate title text",
-                        className: "cst-ai-btn",
-                        loading: !!stepFieldAiLoading[`${step}_title`],
-                        onClick: () => generateStepFieldSuggestion(step, "title")
-                      }
-                    ) })
-                  }
-                ),
-                /* @__PURE__ */ jsxRuntimeExports.jsx(
-                  TextField$1,
-                  {
-                    label: "Subtitle",
-                    value: config2[`step_${step}_subtitle`] || "",
-                    onChange: (v) => updateConfig(`step_${step}_subtitle`, v),
-                    autoComplete: "off",
-                    placeholder: "e.g. Select one",
-                    connectedRight: /* @__PURE__ */ jsxRuntimeExports.jsx(Tooltip, { content: "Generate text", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
-                      Button,
-                      {
-                        size: "slim",
-                        variant: "secondary",
-                        icon: SvgMagicIcon,
-                        accessibilityLabel: "Generate subtitle text",
-                        className: "cst-ai-btn",
-                        loading: !!stepFieldAiLoading[`${step}_subtitle`],
-                        onClick: () => generateStepFieldSuggestion(step, "subtitle")
-                      }
-                    ) })
-                  }
-                ),
-                /* @__PURE__ */ jsxRuntimeExports.jsx(
-                  Select,
-                  {
-                    label: "Collection",
-                    options: [
-                      { label: "+ Choose a collection", value: "" },
-                      ...(collections || []).map((col) => ({
-                        label: col.title,
-                        value: col.handle
-                      }))
-                    ],
-                    value: config2[`step_${step}_collection`] || "",
-                    onChange: (v) => updateConfig(`step_${step}_collection`, v),
-                    error: stepErrors == null ? void 0 : stepErrors[`step_${step}_collection`]
-                  }
-                ),
-                /* @__PURE__ */ jsxRuntimeExports.jsx(
-                  TextField$1,
-                  {
-                    label: "Selection Limit",
-                    type: "number",
-                    value: config2[`step_${step}_limit`] == null ? "" : String(config2[`step_${step}_limit`]),
-                    onChange: (v) => updateConfig(`step_${step}_limit`, v === "" ? "" : Math.max(1, Number(v))),
-                    autoComplete: "off",
-                    placeholder: "Unlimited",
-                    helpText: "Leave blank for unlimited"
-                  }
-                )
-              ] })
-            ] }, step);
-          }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs(
-            "button",
-            {
-              type: "button",
-              onClick: addStep,
-              style: {
-                width: "100%",
-                padding: "10px",
-                border: "1.5px dashed #c9cccf",
-                borderRadius: 8,
-                background: "#f6f6f7",
-                cursor: "pointer",
-                fontSize: 13,
-                fontWeight: 600,
-                color: "#2c6ecb",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 6
-              },
-              children: [
-                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { style: { fontSize: 18, lineHeight: 1 }, children: "+" }),
-                " Add Collection"
-              ]
-            }
-          )
-        ] })
-      }
-    );
-  }
-  if (layout === "layout2" || layout === "layout5" || layout === "layout6" || layout === "layout7") {
-    const isQuickShop = layout === "layout5" || layout === "layout6" || layout === "layout7";
-    const tabCount = Number(config2.tab_count || 1);
-    const cols = [...Array(tabCount)].map((_, k) => config2[`col_${k + 1}`] || "");
-    const setCols = (list) => {
-      const count = Math.max(1, list.length);
-      for (let k = 1; k <= Math.max(count, tabCount); k++) updateConfig(`col_${k}`, k <= list.length ? list[k - 1] : "");
-      updateConfig("tab_count", count);
-    };
-    const addTab = () => updateConfig("tab_count", tabCount + 1);
-    const removeTab = (index) => setCols(cols.filter((_, k) => k !== index));
-    const moveTab = (index, by) => {
-      const list = [...cols];
-      [list[index], list[index + by]] = [list[index + by], list[index]];
-      setCols(list);
-    };
-    const titles = config2.qs_col_titles && typeof config2.qs_col_titles === "object" ? config2.qs_col_titles : {};
-    const titleOf = (handle) => {
-      var _a;
-      return ((_a = (collections || []).find((c) => c.handle === handle)) == null ? void 0 : _a.title) || handle;
-    };
-    const grouped = !!config2.qs_group_by_collection;
-    const arrowStyle = (off) => ({ background: "none", border: "1px solid #c9cccf", borderRadius: 6, width: 28, height: 28, cursor: off ? "default" : "pointer", opacity: off ? 0.35 : 1, fontSize: 14, lineHeight: 1, marginBottom: 4 });
-    return /* @__PURE__ */ jsxRuntimeExports.jsx(
-      SectionCard,
-      {
-        title: isQuickShop ? "Box Collections" : "Collections (Switching Tabs)",
-        expanded,
-        onToggle,
-        badge: `${tabCount} ${tabCount === 1 ? "collection" : "collections"}`,
-        children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
-          isQuickShop ? /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { as: "p", variant: "bodySm", tone: "subdued", children: "Products from these collections fill the box. With more than one, each becomes a filter chip (see Filters). The tiers are under Advanced → Offer." }) : /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-bundle-rule-box", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "bodyMd", as: "p", fontWeight: "bold", children: "Bundle Rule" }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                TextField$1,
-                {
-                  label: "Total Products Customer Can Add",
-                  type: "number",
-                  value: String(config2.max_products || 5),
-                  onChange: (v) => {
-                    updateConfig("max_products", Math.max(1, Number(v)));
-                  },
-                  autoComplete: "off",
-                  error: maxProductsError
-                }
-              )
-            ] }),
-            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-inline-group", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                Checkbox,
-                {
-                  label: "Show 'All' Tab",
-                  checked: !!config2.show_tab_all,
-                  onChange: (v) => updateConfig("show_tab_all", v)
-                }
-              ),
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                TextField$1,
-                {
-                  label: "First Tab Label",
-                  value: config2.tab_all_label || "Collections",
-                  onChange: (v) => updateConfig("tab_all_label", v),
-                  autoComplete: "off"
-                }
-              )
-            ] })
-          ] }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-row cst-row--vertical", style: { marginTop: 12, gap: 10 }, children: [...Array(tabCount)].map((_, index) => {
-            const i = index + 1;
-            const handle = config2[`col_${i}`] || "";
-            return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { style: { display: "flex", alignItems: "flex-end", gap: 8 }, children: [
-                /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { flex: 1 }, children: /* @__PURE__ */ jsxRuntimeExports.jsx(
-                  Select,
-                  {
-                    label: `Collection ${i}`,
-                    options: [
-                      { label: "+ Choose a collection", value: "" },
-                      ...(collections || []).map((col) => ({
-                        label: col.title,
-                        value: col.handle
-                      }))
-                    ],
-                    value: config2[`col_${i}`] || "",
-                    onChange: (v) => updateConfig(`col_${i}`, v)
-                  }
-                ) }),
-                tabCount > 1 && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
-                  /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", "aria-label": `Move collection ${i} up`, disabled: index === 0, onClick: () => moveTab(index, -1), style: arrowStyle(index === 0), children: "↑" }),
-                  /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", "aria-label": `Move collection ${i} down`, disabled: index === tabCount - 1, onClick: () => moveTab(index, 1), style: arrowStyle(index === tabCount - 1), children: "↓" })
-                ] }),
-                tabCount > 1 && /* @__PURE__ */ jsxRuntimeExports.jsx(
-                  "button",
-                  {
-                    type: "button",
-                    "aria-label": `Remove collection ${i}`,
-                    onClick: () => removeTab(index),
-                    style: { background: "none", border: "none", cursor: "pointer", color: "#d72c0d", fontSize: 13, fontWeight: 600, padding: "8px 4px", marginBottom: 4 },
-                    children: /* @__PURE__ */ jsxRuntimeExports.jsx(CloseGlyph, {})
-                  }
-                )
-              ] }),
-              isQuickShop && handle && /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { marginTop: 6 }, children: /* @__PURE__ */ jsxRuntimeExports.jsx(
-                TextField$1,
-                {
-                  label: `Name on the page for collection ${i}`,
-                  labelHidden: true,
-                  value: titles[handle] || "",
-                  placeholder: `Name on the page (optional): ${titleOf(handle)}`,
-                  onChange: (v) => updateConfig("qs_col_titles", { ...titles, [handle]: v }),
-                  autoComplete: "off",
-                  maxLength: 60
-                }
-              ) })
-            ] }, i);
-          }) }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs(
-            "button",
-            {
-              type: "button",
-              onClick: addTab,
-              style: {
-                width: "100%",
-                padding: "10px",
-                border: "1.5px dashed #c9cccf",
-                borderRadius: 8,
-                background: "#f6f6f7",
-                cursor: "pointer",
-                fontSize: 13,
-                fontWeight: 600,
-                color: "#2c6ecb",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 6
-              },
-              children: [
-                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { style: { fontSize: 18, lineHeight: 1 }, children: "+" }),
-                " Add Collection"
-              ]
-            }
-          ),
-          isQuickShop && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { as: "p", variant: "bodySm", tone: "subdued", children: "The order here is the order of the filter chips (and of the sections below). A name on the page replaces the collection's Shopify name on the page only; empty = the Shopify name." }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx(
-              Checkbox,
-              {
-                label: "Show products by collection",
-                helpText: "One section per collection, in this order, under its name. A product in two collections shows in the first. Off = one grid, as now.",
-                checked: grouped,
-                onChange: (v) => updateConfig("qs_group_by_collection", v)
-              }
-            ),
-            grouped && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                Select,
-                {
-                  label: "Section title alignment",
-                  options: [{ label: "Left", value: "left" }, { label: "Centre", value: "center" }, { label: "Right", value: "right" }],
-                  value: config2.qs_group_title_align || "left",
-                  onChange: (v) => updateConfig("qs_group_title_align", v)
-                }
-              ),
-              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }, children: [
-                /* @__PURE__ */ jsxRuntimeExports.jsx(
-                  TextField$1,
-                  {
-                    label: "Title size (px)",
-                    type: "number",
-                    min: 10,
-                    max: 40,
-                    placeholder: "20",
-                    autoComplete: "off",
-                    value: config2.qs_group_title_size ? String(config2.qs_group_title_size) : "",
-                    onChange: (v) => updateConfig("qs_group_title_size", v === "" ? null : Number(v))
-                  }
-                ),
-                /* @__PURE__ */ jsxRuntimeExports.jsx(
-                  TextField$1,
-                  {
-                    label: "On phones (px)",
-                    type: "number",
-                    min: 10,
-                    max: 40,
-                    placeholder: "17",
-                    autoComplete: "off",
-                    value: config2.qs_group_title_size_m ? String(config2.qs_group_title_size_m) : "",
-                    onChange: (v) => updateConfig("qs_group_title_size_m", v === "" ? null : Number(v))
-                  }
-                )
-              ] }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx(
-                TextField$1,
-                {
-                  label: "Title for products you added yourself",
-                  autoComplete: "off",
-                  maxLength: 60,
-                  value: config2.qs_extra_title || "",
-                  onChange: (v) => updateConfig("qs_extra_title", v),
-                  helpText: "Products added under Products on the page come last. Empty = no title."
-                }
-              )
-            ] })
-          ] })
-        ] })
-      }
-    );
-  }
-  if (layout === "layout3") {
-    return /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        SectionCard,
-        {
-          title: "Hero Deal Card",
-          expanded,
-          onToggle,
-          children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx(
-              Checkbox,
-              {
-                label: "Show Deal of the Day",
-                checked: config2.show_hero !== false,
-                onChange: (v) => updateConfig("show_hero", v)
-              }
-            ),
-            config2.show_hero !== false && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Hero Image URL", value: config2.hero_image_url || "", onChange: (v) => updateConfig("hero_image_url", v), autoComplete: "off", placeholder: "https://example.com/image.jpg" }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Hero Title", value: config2.hero_title || "Mega Breakfast Bundle", onChange: (v) => updateConfig("hero_title", v), autoComplete: "off" }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Hero Subtitle", value: config2.hero_subtitle || "Milk, Bread, Eggs, Cereal & Juice", onChange: (v) => updateConfig("hero_subtitle", v), autoComplete: "off" }),
-              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-grid-2", children: [
-                /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Hero Price", value: config2.hero_price || formatMoney2(14.99), onChange: (v) => updateConfig("hero_price", v), autoComplete: "off" }),
-                /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Compare Price", value: config2.hero_compare_price || formatMoney2(24.5), onChange: (v) => updateConfig("hero_compare_price", v), autoComplete: "off" })
-              ] }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Button Text", value: config2.hero_btn_text || "Add to Cart - Save 38%", onChange: (v) => updateConfig("hero_btn_text", v), autoComplete: "off" })
-            ] })
-          ] })
-        }
-      ),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Pricing & Discounts", expanded, onToggle, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-bundle-rule-box", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "bodyMd", as: "p", fontWeight: "bold", children: "Bundle Rule" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Number of Categories", type: "number", value: String(config2.col_count || 4), onChange: (v) => updateConfig("col_count", Math.max(1, Number(v))), autoComplete: "off" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Total Products", type: "number", value: String(config2.max_products || 5), onChange: (v) => {
-            updateConfig("max_products", Math.max(1, Number(v)));
-          }, autoComplete: "off", error: maxProductsError })
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-row", children: [...Array(config2.col_count || 4)].map((_, index) => {
-          const i = index + 1;
-          return /* @__PURE__ */ jsxRuntimeExports.jsx(
-            Select,
-            {
-              label: `Category ${i}`,
-              options: [
-                { label: "-- None --", value: "" },
-                ...(collections || []).map((col) => ({
-                  label: col.title,
-                  value: col.handle
-                }))
-              ],
-              value: config2[`col_${i}`] || "",
-              onChange: (v) => updateConfig(`col_${i}`, v)
-            },
-            i
-          );
-        }) })
-      ] }) })
-    ] });
-  }
-  return /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Bundle Rule", expanded, onToggle, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-bundle-rule-box", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Combo Size", type: "number", value: String(config2.combo_size || 1), onChange: (v) => updateConfig("combo_size", Math.max(1, Number(v))), autoComplete: "off" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Total Products", type: "number", value: String(config2.max_products || 5), onChange: (v) => {
-        updateConfig("max_products", Math.max(1, Number(v)));
-      }, autoComplete: "off", error: maxProductsError })
-    ] }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(
-      Select,
-      {
-        label: "Select Collection",
-        options: [
-          { label: "-- Choose a collection --", value: "" },
-          ...(collections || []).map((col) => ({
-            label: col.productsCount ? `${col.title} (${col.productsCount})` : col.title,
-            value: col.handle
-          }))
-        ],
-        value: config2.collection_handle || "",
-        onChange: (v) => updateConfig("collection_handle", v)
-      }
-    )
-  ] }) });
-}
-const GeneralSection = reactExports.memo(GeneralSectionComponent);
-const CLASSIC_DESIGNS = [
-  { layout: "layout1", name: "Guided Architect", short: "Step by step", description: "One collection per step, in order." },
-  { layout: "layout2", name: "Velocity Stream", short: "Collection tabs", description: "Collections as tabs, picked in any order." },
-  { layout: "layout4", name: "Editorial Split", short: "One grid", description: "One collection in a single grid." }
-];
-const CLASSIC_LAYOUTS = CLASSIC_DESIGNS.map((d) => d.layout);
-const MAX_STEPS = 5;
-const MAX_TABS = 8;
-function isClassicLayout(layout) {
-  return !layout || CLASSIC_LAYOUTS.includes(layout);
-}
-function classicDesignName(layout) {
-  return (CLASSIC_DESIGNS.find((d) => d.layout === layout) || CLASSIC_DESIGNS[0]).name;
-}
-const filled = (v) => typeof v === "string" && v.trim() !== "";
-function designCollections(config2, layout = config2 == null ? void 0 : config2.layout) {
-  const c = config2 || {};
-  const out = [];
-  const add = (h) => {
-    if (filled(h) && !out.includes(h)) out.push(h);
-  };
-  if (!layout || layout === "layout1") {
-    const steps = Math.min(MAX_STEPS, Math.max(1, Number(c.max_selections) || 1));
-    for (let i = 1; i <= steps; i++) add(c[`step_${i}_collection`]);
-  } else if (layout === "layout2") {
-    const tabs = Math.min(MAX_TABS, Math.max(1, Number(c.tab_count) || 1));
-    for (let i = 1; i <= tabs; i++) add(c[`col_${i}`]);
-  } else if (layout === "layout4") {
-    add(c.collection_handle);
-  }
-  return out;
-}
-function switchComboDesign(config2, toLayout) {
-  const c = config2 || {};
-  if (!CLASSIC_LAYOUTS.includes(toLayout)) return {};
-  const fromLayout = c.layout || "layout1";
-  const patch = { layout: toLayout };
-  if (fromLayout === toLayout) return patch;
-  const source = designCollections(c, fromLayout);
-  if (!source.length || designCollections(c, toLayout).length) return patch;
-  if (toLayout === "layout1") {
-    const steps = source.slice(0, MAX_STEPS);
-    steps.forEach((handle, i) => {
-      patch[`step_${i + 1}_collection`] = handle;
-    });
-    patch.max_selections = steps.length;
-  } else if (toLayout === "layout2") {
-    const tabs = source.slice(0, MAX_TABS);
-    tabs.forEach((handle, i) => {
-      patch[`col_${i + 1}`] = handle;
-    });
-    patch.tab_count = tabs.length;
-  } else if (toLayout === "layout4") {
-    patch.collection_handle = source[0];
-  }
-  return patch;
-}
-function DesignGlyph({ layout }) {
-  const stroke = "currentColor";
-  if (layout === "layout2") {
-    return /* @__PURE__ */ jsxRuntimeExports.jsxs("svg", { viewBox: "0 0 48 32", width: "48", height: "32", fill: "none", stroke, strokeWidth: "1.5", "aria-hidden": "true", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "4", y: "3", width: "11", height: "5", rx: "2.5", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "18", y: "3", width: "11", height: "5", rx: "2.5" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "32", y: "3", width: "11", height: "5", rx: "2.5" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "4", y: "12", width: "12", height: "16", rx: "2" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "18", y: "12", width: "12", height: "16", rx: "2" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "32", y: "12", width: "12", height: "16", rx: "2" })
-    ] });
-  }
-  if (layout === "layout4") {
-    return /* @__PURE__ */ jsxRuntimeExports.jsxs("svg", { viewBox: "0 0 48 32", width: "48", height: "32", fill: "none", stroke, strokeWidth: "1.5", "aria-hidden": "true", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "4", y: "3", width: "40", height: "9", rx: "2", fill: "currentColor", stroke: "none", opacity: ".35" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "4", y: "15", width: "9", height: "13", rx: "2" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "14.5", y: "15", width: "9", height: "13", rx: "2" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "25", y: "15", width: "9", height: "13", rx: "2" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "35.5", y: "15", width: "8.5", height: "13", rx: "2" })
-    ] });
-  }
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs("svg", { viewBox: "0 0 48 32", width: "48", height: "32", fill: "none", stroke, strokeWidth: "1.5", "aria-hidden": "true", children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsx("circle", { cx: "8", cy: "6", r: "3.5", fill: "currentColor", stroke: "none" }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx("path", { d: "M12 6h8" }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx("circle", { cx: "24", cy: "6", r: "3.5" }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx("path", { d: "M28 6h8" }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx("circle", { cx: "40", cy: "6", r: "3.5" }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "4", y: "13", width: "18", height: "15", rx: "2" }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "26", y: "13", width: "18", height: "15", rx: "2" })
-  ] });
-}
-function DesignSectionComponent({ config: config2, applyConfigPatch, expanded, onToggle }) {
-  var _a;
-  const current = config2.layout || "layout1";
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs(SectionCard, { title: "Design", expanded, onToggle, badge: classicDesignName(current), children: [
-    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-design-grid", role: "radiogroup", "aria-label": "Combo design", children: CLASSIC_DESIGNS.map((design) => {
-      const selected = design.layout === current;
-      return /* @__PURE__ */ jsxRuntimeExports.jsxs(
-        "button",
-        {
-          type: "button",
-          role: "radio",
-          "aria-checked": selected,
-          "data-design": design.layout,
-          className: `cst-design-option${selected ? " is-selected" : ""}`,
-          onClick: () => {
-            if (!selected) applyConfigPatch(switchComboDesign(config2, design.layout));
-          },
-          children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "cst-design-glyph", children: /* @__PURE__ */ jsxRuntimeExports.jsx(DesignGlyph, { layout: design.layout }) }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "cst-design-name", children: design.name }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "cst-design-short", children: design.short })
-          ]
-        },
-        design.layout
-      );
-    }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { marginTop: 10 }, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(Text, { as: "p", variant: "bodySm", tone: "subdued", children: [
-      (_a = CLASSIC_DESIGNS.find((d) => d.layout === current)) == null ? void 0 : _a.description,
-      " Switching keeps your collections, offer and styling."
-    ] }) })
-  ] });
-}
-const DesignSection = reactExports.memo(DesignSectionComponent);
 function createComboWeightCore() {
   var GRAMS_PER_UNIT = {
     GRAMS: 1,
@@ -28093,7 +27437,6 @@ function createComboWeightCore() {
       }
     }
     var rawTiers = Array.isArray(src.tiers) ? src.tiers : [];
-    if (rawTiers.length === 0) errors.push({ field: "tiers", message: "Add at least one tier." });
     if (rawTiers.length > LIMITS2.tiers) errors.push({ field: "tiers", message: "You can add up to " + LIMITS2.tiers + " tiers." });
     var tiers = [];
     var usedIds = {};
@@ -28367,11 +27710,23 @@ function createComboWeightCore() {
   function usesQuickShop2(layout) {
     return layout === QUICK_SHOP_LAYOUT2 || layout === WEIGHT_BOX_LAYOUT2 || layout === QUANTITY_BOX_LAYOUT2;
   }
+  function requiresFirstTier2(config2) {
+    var c = config2 || {};
+    if (usesQuickShop2(c.layout)) return c.qs_require_first_tier === true || c.qs_require_first_tier === "true" || c.qs_require_first_tier === 1;
+    return c.require_first_tier !== false && c.require_first_tier !== "false" && c.require_first_tier !== 0;
+  }
+  function canCheckoutBox2(config2, box, items, tiers) {
+    if (!(items > 0) || !box || box.overMax) return false;
+    if (!requiresFirstTier2(config2)) return true;
+    return !!box.tier || !(tiers && tiers.length);
+  }
   return {
     WEIGHT_BOX_LAYOUT: WEIGHT_BOX_LAYOUT2,
     QUICK_SHOP_LAYOUT: QUICK_SHOP_LAYOUT2,
     QUANTITY_BOX_LAYOUT: QUANTITY_BOX_LAYOUT2,
     usesQuickShop: usesQuickShop2,
+    requiresFirstTier: requiresFirstTier2,
+    canCheckoutBox: canCheckoutBox2,
     MEASURES: MEASURES2,
     measureOf: measureOf2,
     formatItems: formatItems2,
@@ -28407,11 +27762,13 @@ const {
   QUICK_SHOP_LAYOUT,
   QUANTITY_BOX_LAYOUT,
   usesQuickShop,
+  requiresFirstTier,
+  canCheckoutBox,
   MEASURES,
   measureOf,
   formatItems,
-  formatMoney,
-  formatAmount,
+  formatMoney: formatMoney$1,
+  formatAmount: formatAmount$1,
   formatThreshold,
   progressOf,
   TIER_TYPES,
@@ -28499,6 +27856,17 @@ function createQuickShopKit(core2) {
     qs_filter_sort_label: "Sort By",
     qs_filter_instock: false,
     qs_filter_instock_label: "In stock",
+    // Type, Brand, the own tag filter and Sort, each a dropdown or its own
+    // labelled row of chips (like a collection filter group: a tap picks, a
+    // tap on the picked one clears). '' = follow qs_filter_dd_style (one
+    // setting for all four, the first version).
+    qs_filter_type_style: "",
+    // '' | dropdown | chips
+    qs_filter_brand_style: "",
+    qs_filter_custom_style: "",
+    qs_filter_sort_style: "",
+    qs_filter_dd_style: "dropdown",
+    // dropdown | chips
     // Collection filter groups: each group is one filter ("Weight", "Years")
     // whose options are store collections (any collection, not only the
     // page's), shown as a dropdown or a chip row; one option per group.
@@ -28741,6 +28109,18 @@ function createQuickShopKit(core2) {
     if (!wholeMoney || !view || view.measure !== "value") return amount;
     var unit = Math.pow(10, decimals === void 0 ? 2 : decimals);
     return (roundUp ? Math.ceil(Number(amount) / unit - 1e-9) : Math.round(Number(amount) / unit)) * unit;
+  }
+  var CHECKOUT_TAG = /\{\{?\s*(price|prepaid_price|saving)\s*\}?\}/g;
+  function checkoutTags(text, finalPrice, saving, symbol) {
+    var t = String(text == null ? "" : text);
+    if (!new RegExp(CHECKOUT_TAG.source).test(t)) return t;
+    var price = Number(finalPrice) || 0;
+    var off = Number(saving) > 0 ? Math.min(Number(saving), price) : 0;
+    var values2 = price > 0 ? { price, prepaid_price: Math.round((price - off) * 100) / 100, saving: off > 0 ? off : null } : {};
+    return t.replace(CHECKOUT_TAG, function(all, key) {
+      var n = values2[key];
+      return n == null ? "" : money(n, symbol);
+    }).replace(/\s+/g, " ").trim();
   }
   function list(text) {
     var out = [];
@@ -29169,8 +28549,18 @@ function createQuickShopKit(core2) {
     if (on(config2, "qs_filter_instock")) chips.push({ value: "instock", label: opt(config2, "qs_filter_instock_label"), on: !!ui.instock, toggle: true });
     var dd = ui.dd || {};
     var menus = [];
+    function asChips(id) {
+      var own = opt(config2, "qs_filter_" + id + "_style");
+      return (own === "chips" || own === "dropdown" ? own : opt(config2, "qs_filter_dd_style")) === "chips";
+    }
     function addMenu(id, label, values2) {
       if (values2.length < 2) return;
+      if (asChips(id)) {
+        var chipOptions = [];
+        for (var ci = 0; ci < values2.length; ci++) chipOptions.push({ value: values2[ci], label: values2[ci], on: dd[id] === values2[ci] });
+        chipGroups.push({ id, label, style: "chips", value: dd[id] || "", options: chipOptions });
+        return;
+      }
       var options = [{ value: "", label: "All" }];
       for (var i = 0; i < values2.length; i++) options.push({ value: values2[i], label: values2[i] });
       menus.push({ id, label, value: dd[id] || "", options, open: ui.menu === id });
@@ -29211,7 +28601,14 @@ function createQuickShopKit(core2) {
       addMenu("custom", opt(config2, "qs_filter_custom_label"), present.length ? present : custom);
     }
     if (on(config2, "qs_filter_sort")) {
-      menus.push({ id: "sort", label: opt(config2, "qs_filter_sort_label"), value: dd.sort && dd.sort !== "featured" ? dd.sort : "", options: SORTS, open: ui.menu === "sort", isSort: true });
+      var sortValue = dd.sort && dd.sort !== "featured" ? dd.sort : "";
+      if (asChips("sort")) {
+        var sortChips = [];
+        for (var si = 0; si < SORTS.length; si++) sortChips.push({ value: SORTS[si].value, label: SORTS[si].label, on: (sortValue || "featured") === SORTS[si].value });
+        chipGroups.push({ id: "sort", label: opt(config2, "qs_filter_sort_label"), style: "chips", value: sortValue, options: sortChips });
+      } else {
+        menus.push({ id: "sort", label: opt(config2, "qs_filter_sort_label"), value: sortValue, options: SORTS, open: ui.menu === "sort", isSort: true });
+      }
     }
     var active = ui.chip && ui.chip !== "all" || !!ui.instock || !!dd.type || !!dd.brand || !!dd.custom || dd.sort && dd.sort !== "featured";
     for (var ga = 0; ga < groups.length; ga++) if (groups[ga].value) active = true;
@@ -29525,6 +28922,10 @@ function createQuickShopKit(core2) {
         message: bar,
         saved: saved > 4e-3 ? core2.fillMessage(savedTemplate, { saved: money(saved, symbol) }) : "",
         total: money(finalPrice, symbol),
+        // Go to Cart with {price} / {prepaid_price} / {saving} filled in
+        // (input.prepaidSaving from the storefront; the builder has none, so
+        // {prepaid_price} = {price} there).
+        checkoutText: checkoutTags(opt(config2, "qs_btn_label"), finalPrice, input.prepaidSaving, symbol),
         canCheckout: canCheckout(config2, box, items, tiers) && !ui.checkingOut,
         // Why checkout is locked (first offer required, or over the max), shown
         // when the shopper taps the dimmed button instead of nothing happening.
@@ -30056,7 +29457,7 @@ function createQuickShopKit(core2) {
     var cod = model.cod || {};
     var codPlacement = cod.placement === "replace" || cod.placement === "above" ? cod.placement : "below";
     var disabled = !bar.canCheckout;
-    var label = bar.checkingOut ? "Adding…" : opt(config2, "qs_btn_label");
+    var label = bar.checkingOut ? "Adding…" : bar.checkoutText || opt(config2, "qs_btn_label");
     var lockAttrs = bar.lockedWhy ? ' aria-disabled="true" data-value="' + esc(bar.lockedWhy) + '"' : disabled ? " disabled" : "";
     var goAction = bar.lockedWhy ? "checkout-locked" : "checkout";
     var codAction = bar.lockedWhy ? "checkout-locked" : "cod";
@@ -30458,13 +29859,16 @@ const QUICK_SHOP_CSS = `
 .bxq-opt:hover{background:#f3f4f6;}
 .bxq-opt.is-on{color:var(--bxq-accent) !important;font-weight:700;}
 .bxq-scrim{position:fixed;inset:0;z-index:1000;}
-.bxq-grid{display:grid;grid-template-columns:repeat(var(--bxq-cols),minmax(0,1fr));gap:18px;}
+/* Never more than the chosen columns, and never cards under 200px: a narrow page drops a column instead of squeezing every card. */
+.bxq-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(max(200px,calc((100% - (var(--bxq-cols) - 1) * 18px) / var(--bxq-cols))),1fr));gap:18px;}
 .bxq--m .bxq-grid{grid-template-columns:repeat(var(--bxq-cols-m),minmax(0,1fr));gap:10px;}
 .bxq-card{background:var(--bxq-card);border-radius:var(--bxq-radius);padding:12px;display:flex;flex-direction:column;min-width:0;}
 .bxq--m .bxq-card{padding:8px;}
 .bxq-card.is-out .bxq-media img{opacity:.5;}
 .bxq-media{position:relative;aspect-ratio:var(--bxq-ratio);border-radius:calc(var(--bxq-radius) - 2px);overflow:hidden;background:#fff;}
 .bxq-media img{width:100%;height:100%;object-fit:var(--bxq-fit,contain);display:block;}
+/* Other apps put their own badge on product pictures (TryFit "Try On" at top 8px right 8px, right over our +): anything in the picture that isn't ours goes to the left corner. */
+.bxq-media>:not(img):not(picture):not(.bxq-add):not(.bxq-stepper):not(.bxq-soldout):not(.bxq-badge):not(.bxq-noimg){left:8px!important;right:auto!important;}
 .bxq-noimg{display:block;width:100%;height:100%;background:#eef0f3;}
 .bxq-badge{position:absolute;left:0;right:0;bottom:0;padding:16px 10px 6px;font-size:13px;font-weight:800;color:#fff;background:linear-gradient(180deg,transparent,var(--bxq-badge) 70%);}
 .bxq-add{position:absolute;top:8px;right:8px;width:44px;height:44px;border-radius:12px;border:2px solid var(--bxq-accent);background:#fff;color:var(--bxq-accent) !important;display:flex;align-items:center;justify-content:center;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.08);}
@@ -30660,6 +30064,18 @@ const QUICK_SHOP_CSS = `
 .bxq-side .bxq-range-box{flex:1 1 100%;max-width:none;min-width:0;}
 @media (prefers-reduced-motion: reduce){.bxq-fill,.bxq-step-fill,.bxq-miles-fill,.bxq-slim-fill,.bxq-ring-fg{transition:none;}.bxq-bar.is-celebrate .bxq-msg-icon,.bxq-bar.is-celebrate .bxq-msg{animation:none;}}
 `;
+function filterHiddenNote(kind, values2, tagsTyped = "") {
+  if (!values2) return null;
+  if (values2.length >= 2) return null;
+  if (kind === "type") {
+    return values2.length ? `Hidden on this page: all its products have the same product type ("${values2[0]}"). It shows once there are two or more.` : 'Hidden on this page: its products have no product type in Shopify. Set one on each product (Products > Category / Type), or use "Your own tag filter" with tags.';
+  }
+  if (kind === "brand") {
+    return values2.length ? `Hidden on this page: all its products have the same vendor ("${values2[0]}"). It shows once there are two or more.` : "Hidden on this page: its products have no vendor in Shopify.";
+  }
+  if (!String(tagsTyped).trim()) return null;
+  return values2.length ? `Hidden on this page: only one of these tags is on its products ("${values2[0]}"). It shows once two or more are.` : "Hidden on this page: none of these tags is on its products.";
+}
 const kit$1 = createQuickShopKit(createComboWeightCore());
 const val$1 = (config2, key) => kit$1.opt(config2, key);
 const isOn = (config2, key) => kit$1.on(config2, key);
@@ -30995,8 +30411,7 @@ function PickedList({ title, help, items, type, onChange, shopify: shopify2, max
     items.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsx(InlineStack, { gap: "100", children: items.map((x) => /* @__PURE__ */ jsxRuntimeExports.jsx(Tag, { onRemove: () => onChange(items.filter((y) => y.id !== x.id)), children: x.title || x.handle || x.id }, x.id)) })
   ] });
 }
-function ProductsSectionComponent$1({ config: config2, updateConfig, expanded, onToggle }) {
-  const shopify2 = useAppBridge();
+function useBoxProducts(config2, updateConfig) {
   const titles = config2.weight_qualify_titles || {};
   const named = (ids) => (ids || []).map((id) => ({ id, title: titles[id] || "" }));
   const pricing = config2.weight_pricing || defaultWeightPricing(fixedMeasureFor(config2.layout) || "weight");
@@ -31006,7 +30421,26 @@ function ProductsSectionComponent$1({ config: config2, updateConfig, expanded, o
     updateConfig("weight_pricing", { ...pricing, qualify: { ...qualify, [key]: list.map((x) => x.id) } });
     remember(list);
   };
-  const extra = named(qualify.extra_product_ids);
+  return { named, qualify, remember, setQualify, extra: named(qualify.extra_product_ids) };
+}
+function BoxProductsPicker({ config: config2, updateConfig, title = "Or pick specific products", help }) {
+  const shopify2 = useAppBridge();
+  const { extra, setQualify } = useBoxProducts(config2, updateConfig);
+  return /* @__PURE__ */ jsxRuntimeExports.jsx(
+    PickedList,
+    {
+      title,
+      type: "product",
+      items: extra,
+      shopify: shopify2,
+      help: help || "Use these with collections or on their own: a box needs at least one collection or one product. They count toward the box offer.",
+      onChange: (list) => setQualify("extra_product_ids", list)
+    }
+  );
+}
+function ProductsSectionComponent$1({ config: config2, updateConfig, expanded, onToggle }) {
+  const shopify2 = useAppBridge();
+  const { named, qualify, remember, setQualify, extra } = useBoxProducts(config2, updateConfig);
   const noOffer = named(qualify.exclude_product_ids);
   const hidden = named(config2.box_hide_product_ids);
   const hiddenCols = Array.isArray(config2.box_hide_collections) ? config2.box_hide_collections : [];
@@ -31142,11 +30576,37 @@ function SizeField({ PxField: PxField2, config: config2, updateConfig, keyName, 
   const value = v === null || v === void 0 || v === "" ? fallback : Number(v);
   return /* @__PURE__ */ jsxRuntimeExports.jsx(PxField2, { label, value, min, max, onChange: (n) => updateConfig(keyName, n) });
 }
-function FiltersSectionComponent({ config: config2, updateConfig, expanded, onToggle, collections, PxField: PxField2 }) {
+function FiltersSectionComponent({ config: config2, updateConfig, expanded, onToggle, collections, PxField: PxField2, pageProducts }) {
   const source = val$1(config2, "qs_chips_source");
-  const toggleWithLabel = (key, labelKey, title, help) => /* @__PURE__ */ jsxRuntimeExports.jsxs(BlockStack, { gap: "100", children: [
+  const pageValues = reactExports.useMemo(() => {
+    const pool = Object.values(pageProducts || {}).flat().filter(Boolean);
+    if (!pool.length) return null;
+    const uniq = (list) => [...new Set(list.map((v) => String(v || "").trim()).filter(Boolean))];
+    const typed = String(config2.qs_filter_custom_tags || "").split(",").map((t) => t.trim()).filter(Boolean);
+    const hasTag = (p, t) => (p.tags || []).some((x) => String(x).toLowerCase() === t.toLowerCase());
+    return {
+      type: uniq(pool.map((p) => p.productType)),
+      brand: uniq(pool.map((p) => p.vendor)),
+      custom: typed.filter((t) => pool.some((p) => hasTag(p, t)))
+    };
+  }, [pageProducts, config2.qs_filter_custom_tags]);
+  const hiddenNote = (key) => {
+    const kind = { qs_filter_type: "type", qs_filter_brand: "brand", qs_filter_custom: "custom" }[key];
+    return kind && isOn(config2, key) && pageValues ? filterHiddenNote(kind, pageValues[kind], config2.qs_filter_custom_tags) : null;
+  };
+  const toggleWithLabel = (key, labelKey, title, help, styleKey = null) => /* @__PURE__ */ jsxRuntimeExports.jsxs(BlockStack, { gap: "100", children: [
     /* @__PURE__ */ jsxRuntimeExports.jsx(Checkbox, { label: title, checked: isOn(config2, key), onChange: (v) => updateConfig(key, v), helpText: help }),
-    isOn(config2, key) && /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Label", labelHidden: true, value: val$1(config2, labelKey), onChange: (v) => updateConfig(labelKey, v), autoComplete: "off" })
+    hiddenNote(key) && /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { as: "p", variant: "bodySm", tone: "caution", children: hiddenNote(key) }),
+    isOn(config2, key) && /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Label", labelHidden: true, value: val$1(config2, labelKey), onChange: (v) => updateConfig(labelKey, v), autoComplete: "off" }),
+    isOn(config2, key) && styleKey && /* @__PURE__ */ jsxRuntimeExports.jsx(
+      Select,
+      {
+        label: "Shown as",
+        options: GROUP_STYLES,
+        value: val$1(config2, styleKey) || val$1(config2, "qs_filter_dd_style") || "dropdown",
+        onChange: (v) => updateConfig(styleKey, v)
+      }
+    )
   ] });
   return /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Filters", expanded, onToggle, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
     /* @__PURE__ */ jsxRuntimeExports.jsx(
@@ -31203,9 +30663,9 @@ function FiltersSectionComponent({ config: config2, updateConfig, expanded, onTo
     /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-section-divider", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "headingSm", as: "h6", children: "Collection filters" }) }),
     /* @__PURE__ */ jsxRuntimeExports.jsx(CollectionFilterGroups, { config: config2, updateConfig, collections }),
     /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-section-divider", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "headingSm", as: "h6", children: "Dropdown filters" }) }),
-    toggleWithLabel("qs_filter_type", "qs_filter_type_label", "Product type", "Lists the Shopify product types on the page."),
-    toggleWithLabel("qs_filter_brand", "qs_filter_brand_label", "Brand (vendor)", "Lists the vendors on the page."),
-    toggleWithLabel("qs_filter_custom", "qs_filter_custom_label", "Your own tag filter", "A dropdown of tags you choose, e.g. Cut: Boneless, With skin."),
+    toggleWithLabel("qs_filter_type", "qs_filter_type_label", "Product type", "Lists the Shopify product types on the page.", "qs_filter_type_style"),
+    toggleWithLabel("qs_filter_brand", "qs_filter_brand_label", "Brand (vendor)", "Lists the vendors on the page.", "qs_filter_brand_style"),
+    toggleWithLabel("qs_filter_custom", "qs_filter_custom_label", "Your own tag filter", "Tags you choose, e.g. Cut: Boneless, With skin.", "qs_filter_custom_style"),
     isOn(config2, "qs_filter_custom") && /* @__PURE__ */ jsxRuntimeExports.jsx(
       TextField$1,
       {
@@ -31220,9 +30680,9 @@ function FiltersSectionComponent({ config: config2, updateConfig, expanded, onTo
     toggleWithLabel("qs_filter_weight", "qs_filter_weight_label", "Weight", "From your products' Shopify variant weights, e.g. 250 g, 500 g, 1 kg."),
     isOn(config2, "qs_filter_weight") && /* @__PURE__ */ jsxRuntimeExports.jsx(WeightFilterOptions, { config: config2, updateConfig }),
     toggleWithLabel("qs_filter_price", "qs_filter_price_label", "Price slider", "Shoppers drag from – to between the cheapest and dearest product on the page."),
-    toggleWithLabel("qs_filter_sort", "qs_filter_sort_label", "Sort", "Price, biggest discount, name."),
+    toggleWithLabel("qs_filter_sort", "qs_filter_sort_label", "Sort", "Price, biggest discount, name.", "qs_filter_sort_style"),
     toggleWithLabel("qs_filter_instock", "qs_filter_instock_label", "“In stock” chip", "Hides sold-out products when on."),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { as: "p", variant: "bodySm", tone: "subdued", children: "A dropdown only shows when the products on the page have at least two values for it." }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { as: "p", variant: "bodySm", tone: "subdued", children: "A filter only shows when the products on the page have at least two values for it." }),
     /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-section-divider", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "headingSm", as: "h6", children: "Filter look" }) }),
     /* @__PURE__ */ jsxRuntimeExports.jsx(
       Select,
@@ -31420,7 +30880,7 @@ function ProgressSectionComponent({ config: config2, updateConfig, expanded, onT
   return /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Top progress", expanded, onToggle, badge: (_a = TOP_STYLES.find((s) => s.value === style)) == null ? void 0 : _a.label, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
     /* @__PURE__ */ jsxRuntimeExports.jsx(StylePicker, { label: "Style", value: style, options: TOP_STYLES, onChange: (v) => updateConfig("qs_top_style", v) }),
     style !== "none" && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Heading", value: val$1(config2, "qs_top_title"), onChange: (v) => updateConfig("qs_top_title", v), autoComplete: "off", helpText: "Empty = no heading. The message under it comes from Advanced → Offer." }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Heading", value: val$1(config2, "qs_top_title"), onChange: (v) => updateConfig("qs_top_title", v), autoComplete: "off", helpText: "Empty = no heading. The message under it comes from Layout → Offer." }),
       /* @__PURE__ */ jsxRuntimeExports.jsx(Checkbox, { label: "Stays at the top while scrolling", checked: isOn(config2, "qs_top_sticky"), onChange: (v) => updateConfig("qs_top_sticky", v) }),
       isOn(config2, "qs_top_sticky") && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
         /* @__PURE__ */ jsxRuntimeExports.jsx(Px, { PxField: PxField2, config: config2, updateConfig, keyName: "qs_top_offset", label: "Space from the top of the screen", max: 300 }),
@@ -31462,7 +30922,7 @@ function BarSectionComponent({ config: config2, updateConfig, expanded, onToggle
   return /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Bottom bar", expanded, onToggle, badge: (_b = BAR_STYLES.find((s) => s.value === style)) == null ? void 0 : _b.label, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
     /* @__PURE__ */ jsxRuntimeExports.jsx(StylePicker, { label: "Style", value: style, options: styles2, onChange: (v) => updateConfig("qs_bar_style", v) }),
     style === "slots" && /* @__PURE__ */ jsxRuntimeExports.jsxs(Text, { as: "p", variant: "bodySm", tone: "subdued", children: [
-      'One box per item the next offer needs: added items show their picture (tap to take one out), the rest a +. Shown before anything is added. The message on top is the one under Advanced → Offer (e.g. "Select ',
+      'One box per item the next offer needs: added items show their picture (tap to take one out), the rest a +. Shown before anything is added. The message on top is the one under Layout → Offer (e.g. "Select ',
       "{{remaining}}",
       " more to get ",
       "{{tier}}",
@@ -31484,7 +30944,7 @@ function BarSectionComponent({ config: config2, updateConfig, expanded, onToggle
     ] }),
     /* @__PURE__ */ jsxRuntimeExports.jsx(Checkbox, { label: "Celebrate when a tier unlocks", checked: isOn(config2, "qs_bar_celebrate"), onChange: (v) => updateConfig("qs_bar_celebrate", v) }),
     /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-section-divider", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "headingSm", as: "h6", children: "Button" }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Button text", value: val$1(config2, "qs_btn_label"), onChange: (v) => updateConfig("qs_btn_label", v), autoComplete: "off", maxLength: 30 }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Button text", value: val$1(config2, "qs_btn_label"), onChange: (v) => updateConfig("qs_btn_label", v), autoComplete: "off", maxLength: 30, helpText: "Prices: {price} = the box total, {prepaid_price} = after the prepaid discount, {saving} = what it saves. A box with an offer gets no prepaid discount at checkout, so there {prepaid_price} = {price}." }),
     /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-grid-2", children: [
       PxField2 && /* @__PURE__ */ jsxRuntimeExports.jsx(PxField2, { label: "Text size", value: Number(config2.qs_btn_font_size) || 16, min: 12, max: 24, onChange: (v) => updateConfig("qs_btn_font_size", v) }),
       /* @__PURE__ */ jsxRuntimeExports.jsx(Px, { PxField: PxField2, config: config2, updateConfig, keyName: "qs_btn_font_size_m", label: "Text size on phones", min: 11, max: 22 }),
@@ -31556,6 +31016,714 @@ const QuickShopCardsSection = reactExports.memo(CardsSectionComponent);
 const QuickShopProgressSection = reactExports.memo(ProgressSectionComponent);
 const QuickShopBarSection = reactExports.memo(BarSectionComponent);
 const QuickShopColorsSection = reactExports.memo(ColorsSectionComponent);
+function getCurrencySymbol(currencyCode = "USD") {
+  const symbolMap = {
+    USD: "$",
+    EUR: "€",
+    GBP: "£",
+    JPY: "¥",
+    INR: "₹",
+    AUD: "A$",
+    CAD: "C$",
+    CHF: "CHF",
+    CNY: "¥",
+    SEK: "kr",
+    NZD: "NZ$",
+    MXN: "$",
+    SGD: "S$",
+    HKD: "HK$",
+    NOK: "kr",
+    KRW: "₩",
+    TRY: "₺",
+    RUB: "₽",
+    BRL: "R$",
+    ZAR: "R",
+    THB: "฿",
+    MYR: "RM",
+    PHP: "₱",
+    IDR: "Rp",
+    VND: "₫",
+    KES: "KSh",
+    NGN: "₦",
+    PKR: "₨",
+    BDT: "৳",
+    AED: "د.إ",
+    SAR: "﷼",
+    QAR: "﷼"
+  };
+  return symbolMap[currencyCode] || currencyCode;
+}
+function formatAmount(value, currencySymbol = "$", currencyCode = "USD", locale = "en-US") {
+  const amount = parseFloat(value) || 0;
+  const localeMap = {
+    USD: "en-US",
+    EUR: "en-EN",
+    GBP: "en-GB",
+    INR: "en-IN",
+    JPY: "ja-JP",
+    AUD: "en-AU",
+    CAD: "en-CA",
+    CHF: "de-CH",
+    CNY: "zh-CN",
+    KRW: "ko-KR",
+    THB: "th-TH"
+  };
+  const effectiveLocale = localeMap[currencyCode] || locale;
+  if (currencyCode === "JPY" || currencyCode === "KRW") {
+    return `${currencySymbol}${amount.toLocaleString(effectiveLocale, {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 0
+    })}`;
+  }
+  return `${currencySymbol}${amount.toLocaleString(effectiveLocale, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })}`;
+}
+const AMBIGUOUS_DOLLAR_CURRENCIES = /* @__PURE__ */ new Set(["AUD", "CAD", "NZD", "SGD", "HKD"]);
+function formatMoney(value, { currencyCode = "USD", locale } = {}) {
+  const amount = parseFloat(value) || 0;
+  const effectiveLocale = locale || getLocaleForCurrency(currencyCode);
+  const formatLocale = AMBIGUOUS_DOLLAR_CURRENCIES.has(currencyCode) ? "en" : effectiveLocale;
+  try {
+    return new Intl.NumberFormat(formatLocale, {
+      style: "currency",
+      currency: currencyCode
+    }).format(amount);
+  } catch (error) {
+    console.error("[Currency] formatMoney: Intl.NumberFormat failed, falling back:", error.message);
+    return formatAmount(amount, getCurrencySymbol(currencyCode), currencyCode, effectiveLocale);
+  }
+}
+function getLocaleForCurrency(currencyCode) {
+  const localeMap = {
+    USD: "en-US",
+    EUR: "en-EN",
+    GBP: "en-GB",
+    INR: "en-IN",
+    JPY: "ja-JP",
+    AUD: "en-AU",
+    CAD: "en-CA",
+    CHF: "de-CH",
+    CNY: "zh-CN",
+    KRW: "ko-KR",
+    THB: "th-TH",
+    BRL: "pt-BR",
+    MXN: "es-MX",
+    ZAR: "en-ZA"
+  };
+  return localeMap[currencyCode] || "en-US";
+}
+const DEFAULTS$1 = { symbol: "$", code: "USD", locale: "en-US" };
+const CurrencyContext = React.createContext({
+  ...DEFAULTS$1,
+  formatMoney: (amount) => formatMoney(amount, { currencyCode: DEFAULTS$1.code, locale: DEFAULTS$1.locale })
+});
+const useCurrency = () => {
+  const context = React.useContext(CurrencyContext);
+  if (!context) {
+    console.warn("[Currency] useCurrency called outside of CurrencyProvider, using defaults");
+    return { ...DEFAULTS$1, formatMoney: (amount) => formatMoney(amount, { currencyCode: DEFAULTS$1.code, locale: DEFAULTS$1.locale }) };
+  }
+  return context;
+};
+function CloseGlyph() {
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("svg", { width: "1em", height: "1em", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "3", strokeLinecap: "round", style: { display: "inline-block", verticalAlign: "-0.125em" }, children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx("line", { x1: "5", y1: "5", x2: "19", y2: "19" }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx("line", { x1: "19", y1: "5", x2: "5", y2: "19" })
+  ] });
+}
+function GeneralSectionComponent({
+  config: config2,
+  collections,
+  updateConfig,
+  expanded,
+  onToggle,
+  stepErrors,
+  maxProductsError,
+  stepFieldAiLoading,
+  generateStepFieldSuggestion
+}) {
+  const { formatMoney: formatMoney2 } = useCurrency();
+  const layout = config2.layout;
+  if (layout === "layout1") {
+    const numSteps = Number(config2.max_selections || 1);
+    const addStep = () => updateConfig("max_selections", numSteps + 1);
+    const removeStep = (step) => {
+      updateConfig("max_selections", Math.max(1, numSteps - 1));
+      updateConfig(`step_${step}_collection`, "");
+      updateConfig(`step_${step}_title`, "");
+      updateConfig(`step_${step}_subtitle`, "");
+      updateConfig(`step_${step}_limit`, "");
+    };
+    return /* @__PURE__ */ jsxRuntimeExports.jsx(
+      SectionCard,
+      {
+        title: "Steps & Collections",
+        expanded,
+        onToggle,
+        badge: `${numSteps} ${numSteps === 1 ? "collection" : "collections"}`,
+        children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-bundle-rule-box", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "bodyMd", as: "p", fontWeight: "bold", children: "Bundle Rule" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx(
+              TextField$1,
+              {
+                label: "Total Products Customer Can Add",
+                type: "number",
+                value: String(config2.max_products || 5),
+                onChange: (v) => {
+                  updateConfig("max_products", Math.max(1, Number(v)));
+                },
+                autoComplete: "off",
+                error: maxProductsError,
+                helpText: "Maximum total products across all collections."
+              }
+            )
+          ] }),
+          [...Array(numSteps)].map((_, index) => {
+            const step = index + 1;
+            return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-step-block", children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }, children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsxs(Text, { variant: "bodyMd", as: "p", fontWeight: "bold", children: [
+                  "Collection ",
+                  step
+                ] }),
+                numSteps > 1 && /* @__PURE__ */ jsxRuntimeExports.jsxs(
+                  "button",
+                  {
+                    type: "button",
+                    onClick: () => removeStep(step),
+                    style: { background: "none", border: "none", cursor: "pointer", color: "#d72c0d", fontSize: 13, fontWeight: 600, padding: "2px 6px" },
+                    children: [
+                      /* @__PURE__ */ jsxRuntimeExports.jsx(CloseGlyph, {}),
+                      " Remove"
+                    ]
+                  }
+                )
+              ] }),
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-step-fields", children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx(
+                  TextField$1,
+                  {
+                    label: "Title",
+                    value: config2[`step_${step}_title`] || "",
+                    onChange: (v) => updateConfig(`step_${step}_title`, v),
+                    autoComplete: "off",
+                    placeholder: `e.g. ${step === 1 ? "Cleanser" : step === 2 ? "Toner" : "Product"}`,
+                    connectedRight: /* @__PURE__ */ jsxRuntimeExports.jsx(Tooltip, { content: "Generate text", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+                      Button,
+                      {
+                        size: "slim",
+                        variant: "secondary",
+                        icon: SvgMagicIcon,
+                        accessibilityLabel: "Generate title text",
+                        className: "cst-ai-btn",
+                        loading: !!stepFieldAiLoading[`${step}_title`],
+                        onClick: () => generateStepFieldSuggestion(step, "title")
+                      }
+                    ) })
+                  }
+                ),
+                /* @__PURE__ */ jsxRuntimeExports.jsx(
+                  TextField$1,
+                  {
+                    label: "Subtitle",
+                    value: config2[`step_${step}_subtitle`] || "",
+                    onChange: (v) => updateConfig(`step_${step}_subtitle`, v),
+                    autoComplete: "off",
+                    placeholder: "e.g. Select one",
+                    connectedRight: /* @__PURE__ */ jsxRuntimeExports.jsx(Tooltip, { content: "Generate text", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+                      Button,
+                      {
+                        size: "slim",
+                        variant: "secondary",
+                        icon: SvgMagicIcon,
+                        accessibilityLabel: "Generate subtitle text",
+                        className: "cst-ai-btn",
+                        loading: !!stepFieldAiLoading[`${step}_subtitle`],
+                        onClick: () => generateStepFieldSuggestion(step, "subtitle")
+                      }
+                    ) })
+                  }
+                ),
+                /* @__PURE__ */ jsxRuntimeExports.jsx(
+                  Select,
+                  {
+                    label: "Collection",
+                    options: [
+                      { label: "+ Choose a collection", value: "" },
+                      ...(collections || []).map((col) => ({
+                        label: col.title,
+                        value: col.handle
+                      }))
+                    ],
+                    value: config2[`step_${step}_collection`] || "",
+                    onChange: (v) => updateConfig(`step_${step}_collection`, v),
+                    error: stepErrors == null ? void 0 : stepErrors[`step_${step}_collection`]
+                  }
+                ),
+                /* @__PURE__ */ jsxRuntimeExports.jsx(
+                  TextField$1,
+                  {
+                    label: "Selection Limit",
+                    type: "number",
+                    value: config2[`step_${step}_limit`] == null ? "" : String(config2[`step_${step}_limit`]),
+                    onChange: (v) => updateConfig(`step_${step}_limit`, v === "" ? "" : Math.max(1, Number(v))),
+                    autoComplete: "off",
+                    placeholder: "Unlimited",
+                    helpText: "Leave blank for unlimited"
+                  }
+                )
+              ] })
+            ] }, step);
+          }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs(
+            "button",
+            {
+              type: "button",
+              onClick: addStep,
+              style: {
+                width: "100%",
+                padding: "10px",
+                border: "1.5px dashed #c9cccf",
+                borderRadius: 8,
+                background: "#f6f6f7",
+                cursor: "pointer",
+                fontSize: 13,
+                fontWeight: 600,
+                color: "#2c6ecb",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 6
+              },
+              children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { style: { fontSize: 18, lineHeight: 1 }, children: "+" }),
+                " Add Collection"
+              ]
+            }
+          )
+        ] })
+      }
+    );
+  }
+  if (layout === "layout2" || layout === "layout5" || layout === "layout6" || layout === "layout7") {
+    const isQuickShop = layout === "layout5" || layout === "layout6" || layout === "layout7";
+    const tabCount = Number(config2.tab_count || 1);
+    const cols = [...Array(tabCount)].map((_, k) => config2[`col_${k + 1}`] || "");
+    const setCols = (list) => {
+      const count = Math.max(1, list.length);
+      for (let k = 1; k <= Math.max(count, tabCount); k++) updateConfig(`col_${k}`, k <= list.length ? list[k - 1] : "");
+      updateConfig("tab_count", count);
+    };
+    const addTab = () => updateConfig("tab_count", tabCount + 1);
+    const removeTab = (index) => setCols(cols.filter((_, k) => k !== index));
+    const moveTab = (index, by) => {
+      const list = [...cols];
+      [list[index], list[index + by]] = [list[index + by], list[index]];
+      setCols(list);
+    };
+    const titles = config2.qs_col_titles && typeof config2.qs_col_titles === "object" ? config2.qs_col_titles : {};
+    const titleOf = (handle) => {
+      var _a;
+      return ((_a = (collections || []).find((c) => c.handle === handle)) == null ? void 0 : _a.title) || handle;
+    };
+    const grouped = !!config2.qs_group_by_collection;
+    const arrowStyle = (off) => ({ background: "none", border: "1px solid #c9cccf", borderRadius: 6, width: 28, height: 28, cursor: off ? "default" : "pointer", opacity: off ? 0.35 : 1, fontSize: 14, lineHeight: 1, marginBottom: 4 });
+    return /* @__PURE__ */ jsxRuntimeExports.jsx(
+      SectionCard,
+      {
+        title: isQuickShop ? "Box Collections" : "Collections (Switching Tabs)",
+        expanded,
+        onToggle,
+        badge: `${tabCount} ${tabCount === 1 ? "collection" : "collections"}`,
+        children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
+          isQuickShop ? /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { as: "p", variant: "bodySm", tone: "subdued", children: "Products from these collections fill the box, plus any products you pick below (or only those: no collection needed). With more than one collection, each becomes a filter chip (see Filters). The tiers are in Offer, just below." }) : /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-bundle-rule-box", children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "bodyMd", as: "p", fontWeight: "bold", children: "Bundle Rule" }),
+              /* @__PURE__ */ jsxRuntimeExports.jsx(
+                TextField$1,
+                {
+                  label: "Total Products Customer Can Add",
+                  type: "number",
+                  value: String(config2.max_products || 5),
+                  onChange: (v) => {
+                    updateConfig("max_products", Math.max(1, Number(v)));
+                  },
+                  autoComplete: "off",
+                  error: maxProductsError
+                }
+              )
+            ] }),
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-inline-group", children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx(
+                Checkbox,
+                {
+                  label: "Show 'All' Tab",
+                  checked: !!config2.show_tab_all,
+                  onChange: (v) => updateConfig("show_tab_all", v)
+                }
+              ),
+              /* @__PURE__ */ jsxRuntimeExports.jsx(
+                TextField$1,
+                {
+                  label: "First Tab Label",
+                  value: config2.tab_all_label || "Collections",
+                  onChange: (v) => updateConfig("tab_all_label", v),
+                  autoComplete: "off"
+                }
+              )
+            ] })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-row cst-row--vertical", style: { marginTop: 12, gap: 10 }, children: [...Array(tabCount)].map((_, index) => {
+            const i = index + 1;
+            const handle = config2[`col_${i}`] || "";
+            return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { style: { display: "flex", alignItems: "flex-end", gap: 8 }, children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { flex: 1 }, children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+                  Select,
+                  {
+                    label: `Collection ${i}`,
+                    options: [
+                      { label: "+ Choose a collection", value: "" },
+                      ...(collections || []).map((col) => ({
+                        label: col.title,
+                        value: col.handle
+                      }))
+                    ],
+                    value: config2[`col_${i}`] || "",
+                    onChange: (v) => updateConfig(`col_${i}`, v)
+                  }
+                ) }),
+                tabCount > 1 && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+                  /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", "aria-label": `Move collection ${i} up`, disabled: index === 0, onClick: () => moveTab(index, -1), style: arrowStyle(index === 0), children: "↑" }),
+                  /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", "aria-label": `Move collection ${i} down`, disabled: index === tabCount - 1, onClick: () => moveTab(index, 1), style: arrowStyle(index === tabCount - 1), children: "↓" })
+                ] }),
+                tabCount > 1 && /* @__PURE__ */ jsxRuntimeExports.jsx(
+                  "button",
+                  {
+                    type: "button",
+                    "aria-label": `Remove collection ${i}`,
+                    onClick: () => removeTab(index),
+                    style: { background: "none", border: "none", cursor: "pointer", color: "#d72c0d", fontSize: 13, fontWeight: 600, padding: "8px 4px", marginBottom: 4 },
+                    children: /* @__PURE__ */ jsxRuntimeExports.jsx(CloseGlyph, {})
+                  }
+                )
+              ] }),
+              isQuickShop && handle && /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { marginTop: 6 }, children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+                TextField$1,
+                {
+                  label: `Name on the page for collection ${i}`,
+                  labelHidden: true,
+                  value: titles[handle] || "",
+                  placeholder: `Name on the page (optional): ${titleOf(handle)}`,
+                  onChange: (v) => updateConfig("qs_col_titles", { ...titles, [handle]: v }),
+                  autoComplete: "off",
+                  maxLength: 60
+                }
+              ) })
+            ] }, i);
+          }) }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs(
+            "button",
+            {
+              type: "button",
+              onClick: addTab,
+              style: {
+                width: "100%",
+                padding: "10px",
+                border: "1.5px dashed #c9cccf",
+                borderRadius: 8,
+                background: "#f6f6f7",
+                cursor: "pointer",
+                fontSize: 13,
+                fontWeight: 600,
+                color: "#2c6ecb",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 6
+              },
+              children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { style: { fontSize: 18, lineHeight: 1 }, children: "+" }),
+                " Add Collection"
+              ]
+            }
+          ),
+          isQuickShop && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { as: "p", variant: "bodySm", tone: "subdued", children: "The order here is the order of the filter chips (and of the sections below). A name on the page replaces the collection's Shopify name on the page only; empty = the Shopify name." }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { borderTop: "1px solid #e1e3e5", paddingTop: 12 }, children: /* @__PURE__ */ jsxRuntimeExports.jsx(BoxProductsPicker, { config: config2, updateConfig }) }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx(
+              Checkbox,
+              {
+                label: "Show products by collection",
+                helpText: "One section per collection, in this order, under its name. A product in two collections shows in the first. Off = one grid, as now.",
+                checked: grouped,
+                onChange: (v) => updateConfig("qs_group_by_collection", v)
+              }
+            ),
+            grouped && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx(
+                Select,
+                {
+                  label: "Section title alignment",
+                  options: [{ label: "Left", value: "left" }, { label: "Centre", value: "center" }, { label: "Right", value: "right" }],
+                  value: config2.qs_group_title_align || "left",
+                  onChange: (v) => updateConfig("qs_group_title_align", v)
+                }
+              ),
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }, children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx(
+                  TextField$1,
+                  {
+                    label: "Title size (px)",
+                    type: "number",
+                    min: 10,
+                    max: 40,
+                    placeholder: "20",
+                    autoComplete: "off",
+                    value: config2.qs_group_title_size ? String(config2.qs_group_title_size) : "",
+                    onChange: (v) => updateConfig("qs_group_title_size", v === "" ? null : Number(v))
+                  }
+                ),
+                /* @__PURE__ */ jsxRuntimeExports.jsx(
+                  TextField$1,
+                  {
+                    label: "On phones (px)",
+                    type: "number",
+                    min: 10,
+                    max: 40,
+                    placeholder: "17",
+                    autoComplete: "off",
+                    value: config2.qs_group_title_size_m ? String(config2.qs_group_title_size_m) : "",
+                    onChange: (v) => updateConfig("qs_group_title_size_m", v === "" ? null : Number(v))
+                  }
+                )
+              ] }),
+              /* @__PURE__ */ jsxRuntimeExports.jsx(
+                TextField$1,
+                {
+                  label: "Title for products you added yourself",
+                  autoComplete: "off",
+                  maxLength: 60,
+                  value: config2.qs_extra_title || "",
+                  onChange: (v) => updateConfig("qs_extra_title", v),
+                  helpText: "Products added under Products on the page come last. Empty = no title."
+                }
+              )
+            ] })
+          ] })
+        ] })
+      }
+    );
+  }
+  if (layout === "layout3") {
+    return /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        SectionCard,
+        {
+          title: "Hero Deal Card",
+          expanded,
+          onToggle,
+          children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx(
+              Checkbox,
+              {
+                label: "Show Deal of the Day",
+                checked: config2.show_hero !== false,
+                onChange: (v) => updateConfig("show_hero", v)
+              }
+            ),
+            config2.show_hero !== false && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Hero Image URL", value: config2.hero_image_url || "", onChange: (v) => updateConfig("hero_image_url", v), autoComplete: "off", placeholder: "https://example.com/image.jpg" }),
+              /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Hero Title", value: config2.hero_title || "Mega Breakfast Bundle", onChange: (v) => updateConfig("hero_title", v), autoComplete: "off" }),
+              /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Hero Subtitle", value: config2.hero_subtitle || "Milk, Bread, Eggs, Cereal & Juice", onChange: (v) => updateConfig("hero_subtitle", v), autoComplete: "off" }),
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-grid-2", children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Hero Price", value: config2.hero_price || formatMoney2(14.99), onChange: (v) => updateConfig("hero_price", v), autoComplete: "off" }),
+                /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Compare Price", value: config2.hero_compare_price || formatMoney2(24.5), onChange: (v) => updateConfig("hero_compare_price", v), autoComplete: "off" })
+              ] }),
+              /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Button Text", value: config2.hero_btn_text || "Add to Cart - Save 38%", onChange: (v) => updateConfig("hero_btn_text", v), autoComplete: "off" })
+            ] })
+          ] })
+        }
+      ),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Pricing & Discounts", expanded, onToggle, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-bundle-rule-box", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "bodyMd", as: "p", fontWeight: "bold", children: "Bundle Rule" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Number of Categories", type: "number", value: String(config2.col_count || 4), onChange: (v) => updateConfig("col_count", Math.max(1, Number(v))), autoComplete: "off" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Total Products", type: "number", value: String(config2.max_products || 5), onChange: (v) => {
+            updateConfig("max_products", Math.max(1, Number(v)));
+          }, autoComplete: "off", error: maxProductsError })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-row", children: [...Array(config2.col_count || 4)].map((_, index) => {
+          const i = index + 1;
+          return /* @__PURE__ */ jsxRuntimeExports.jsx(
+            Select,
+            {
+              label: `Category ${i}`,
+              options: [
+                { label: "-- None --", value: "" },
+                ...(collections || []).map((col) => ({
+                  label: col.title,
+                  value: col.handle
+                }))
+              ],
+              value: config2[`col_${i}`] || "",
+              onChange: (v) => updateConfig(`col_${i}`, v)
+            },
+            i
+          );
+        }) })
+      ] }) })
+    ] });
+  }
+  return /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Bundle Rule", expanded, onToggle, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-bundle-rule-box", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Combo Size", type: "number", value: String(config2.combo_size || 1), onChange: (v) => updateConfig("combo_size", Math.max(1, Number(v))), autoComplete: "off" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Total Products", type: "number", value: String(config2.max_products || 5), onChange: (v) => {
+        updateConfig("max_products", Math.max(1, Number(v)));
+      }, autoComplete: "off", error: maxProductsError })
+    ] }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx(
+      Select,
+      {
+        label: "Select Collection",
+        options: [
+          { label: "-- Choose a collection --", value: "" },
+          ...(collections || []).map((col) => ({
+            label: col.productsCount ? `${col.title} (${col.productsCount})` : col.title,
+            value: col.handle
+          }))
+        ],
+        value: config2.collection_handle || "",
+        onChange: (v) => updateConfig("collection_handle", v)
+      }
+    )
+  ] }) });
+}
+const GeneralSection = reactExports.memo(GeneralSectionComponent);
+const CLASSIC_DESIGNS = [
+  { layout: "layout1", name: "Guided Architect", short: "Step by step", description: "One collection per step, in order." },
+  { layout: "layout2", name: "Velocity Stream", short: "Collection tabs", description: "Collections as tabs, picked in any order." },
+  { layout: "layout4", name: "Editorial Split", short: "One grid", description: "One collection in a single grid." }
+];
+const CLASSIC_LAYOUTS = CLASSIC_DESIGNS.map((d) => d.layout);
+const MAX_STEPS = 5;
+const MAX_TABS = 8;
+function isClassicLayout(layout) {
+  return !layout || CLASSIC_LAYOUTS.includes(layout);
+}
+function classicDesignName(layout) {
+  return (CLASSIC_DESIGNS.find((d) => d.layout === layout) || CLASSIC_DESIGNS[0]).name;
+}
+const filled = (v) => typeof v === "string" && v.trim() !== "";
+function designCollections(config2, layout = config2 == null ? void 0 : config2.layout) {
+  const c = config2 || {};
+  const out = [];
+  const add = (h) => {
+    if (filled(h) && !out.includes(h)) out.push(h);
+  };
+  if (!layout || layout === "layout1") {
+    const steps = Math.min(MAX_STEPS, Math.max(1, Number(c.max_selections) || 1));
+    for (let i = 1; i <= steps; i++) add(c[`step_${i}_collection`]);
+  } else if (layout === "layout2") {
+    const tabs = Math.min(MAX_TABS, Math.max(1, Number(c.tab_count) || 1));
+    for (let i = 1; i <= tabs; i++) add(c[`col_${i}`]);
+  } else if (layout === "layout4") {
+    add(c.collection_handle);
+  }
+  return out;
+}
+function switchComboDesign(config2, toLayout) {
+  const c = config2 || {};
+  if (!CLASSIC_LAYOUTS.includes(toLayout)) return {};
+  const fromLayout = c.layout || "layout1";
+  const patch = { layout: toLayout };
+  if (fromLayout === toLayout) return patch;
+  const source = designCollections(c, fromLayout);
+  if (!source.length || designCollections(c, toLayout).length) return patch;
+  if (toLayout === "layout1") {
+    const steps = source.slice(0, MAX_STEPS);
+    steps.forEach((handle, i) => {
+      patch[`step_${i + 1}_collection`] = handle;
+    });
+    patch.max_selections = steps.length;
+  } else if (toLayout === "layout2") {
+    const tabs = source.slice(0, MAX_TABS);
+    tabs.forEach((handle, i) => {
+      patch[`col_${i + 1}`] = handle;
+    });
+    patch.tab_count = tabs.length;
+  } else if (toLayout === "layout4") {
+    patch.collection_handle = source[0];
+  }
+  return patch;
+}
+function DesignGlyph({ layout }) {
+  const stroke = "currentColor";
+  if (layout === "layout2") {
+    return /* @__PURE__ */ jsxRuntimeExports.jsxs("svg", { viewBox: "0 0 48 32", width: "48", height: "32", fill: "none", stroke, strokeWidth: "1.5", "aria-hidden": "true", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "4", y: "3", width: "11", height: "5", rx: "2.5", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "18", y: "3", width: "11", height: "5", rx: "2.5" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "32", y: "3", width: "11", height: "5", rx: "2.5" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "4", y: "12", width: "12", height: "16", rx: "2" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "18", y: "12", width: "12", height: "16", rx: "2" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "32", y: "12", width: "12", height: "16", rx: "2" })
+    ] });
+  }
+  if (layout === "layout4") {
+    return /* @__PURE__ */ jsxRuntimeExports.jsxs("svg", { viewBox: "0 0 48 32", width: "48", height: "32", fill: "none", stroke, strokeWidth: "1.5", "aria-hidden": "true", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "4", y: "3", width: "40", height: "9", rx: "2", fill: "currentColor", stroke: "none", opacity: ".35" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "4", y: "15", width: "9", height: "13", rx: "2" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "14.5", y: "15", width: "9", height: "13", rx: "2" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "25", y: "15", width: "9", height: "13", rx: "2" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "35.5", y: "15", width: "8.5", height: "13", rx: "2" })
+    ] });
+  }
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("svg", { viewBox: "0 0 48 32", width: "48", height: "32", fill: "none", stroke, strokeWidth: "1.5", "aria-hidden": "true", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx("circle", { cx: "8", cy: "6", r: "3.5", fill: "currentColor", stroke: "none" }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx("path", { d: "M12 6h8" }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx("circle", { cx: "24", cy: "6", r: "3.5" }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx("path", { d: "M28 6h8" }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx("circle", { cx: "40", cy: "6", r: "3.5" }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "4", y: "13", width: "18", height: "15", rx: "2" }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx("rect", { x: "26", y: "13", width: "18", height: "15", rx: "2" })
+  ] });
+}
+function DesignSectionComponent({ config: config2, applyConfigPatch, expanded, onToggle }) {
+  var _a;
+  const current = config2.layout || "layout1";
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs(SectionCard, { title: "Design", expanded, onToggle, badge: classicDesignName(current), children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-design-grid", role: "radiogroup", "aria-label": "Combo design", children: CLASSIC_DESIGNS.map((design) => {
+      const selected = design.layout === current;
+      return /* @__PURE__ */ jsxRuntimeExports.jsxs(
+        "button",
+        {
+          type: "button",
+          role: "radio",
+          "aria-checked": selected,
+          "data-design": design.layout,
+          className: `cst-design-option${selected ? " is-selected" : ""}`,
+          onClick: () => {
+            if (!selected) applyConfigPatch(switchComboDesign(config2, design.layout));
+          },
+          children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "cst-design-glyph", children: /* @__PURE__ */ jsxRuntimeExports.jsx(DesignGlyph, { layout: design.layout }) }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "cst-design-name", children: design.name }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "cst-design-short", children: design.short })
+          ]
+        },
+        design.layout
+      );
+    }) }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { marginTop: 10 }, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(Text, { as: "p", variant: "bodySm", tone: "subdued", children: [
+      (_a = CLASSIC_DESIGNS.find((d) => d.layout === current)) == null ? void 0 : _a.description,
+      " Switching keeps your collections, offer and styling."
+    ] }) })
+  ] });
+}
+const DesignSection = reactExports.memo(DesignSectionComponent);
 const ACCEPT = "image/png,image/jpeg,image/webp,image/svg+xml";
 function shrinkLogo(file) {
   return new Promise((resolve, reject) => {
@@ -32353,7 +32521,7 @@ function BehaviorSectionComponent({
           ] })
         ] }),
         layout === "layout4" && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Checkout Button Text", value: config2.preview_checkout_btn_text || "Proceed to Checkout", onChange: (v) => updateConfig("preview_checkout_btn_text", v), autoComplete: "off" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Checkout Button Text", value: config2.preview_checkout_btn_text || "Proceed to Checkout", onChange: (v) => updateConfig("preview_checkout_btn_text", v), autoComplete: "off", helpText: 'Prices: {price} = the combo total, {prepaid_price} = after the prepaid discount (COD → Customize → Prepaid discount), {saving} = what it saves. E.g. "Pay {prepaid_price} online". A combo with its own discount shows no prepaid saving.' }),
           /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-grid-2", children: [
             ColorPickerField2 && /* @__PURE__ */ jsxRuntimeExports.jsx(ColorPickerField2, { label: "Button BG", value: config2.preview_checkout_btn_bg || "#000", onChange: (v) => updateConfig("preview_checkout_btn_bg", v) }),
             ColorPickerField2 && /* @__PURE__ */ jsxRuntimeExports.jsx(ColorPickerField2, { label: "Button Text", value: config2.preview_checkout_btn_text_color || "#fff", onChange: (v) => updateConfig("preview_checkout_btn_text_color", v) })
@@ -32406,7 +32574,81 @@ function BehaviorSectionComponent({
   ] });
 }
 const BehaviorSection = reactExports.memo(BehaviorSectionComponent);
-const PLAN_KEYS = ["free", "lite", "starter", "growth", "pro"];
+function AdvancedSectionComponent({
+  config: config2,
+  expandedSections,
+  toggleSection,
+  updateConfig,
+  ColorPickerField: ColorPickerField2
+}) {
+  const isWeight = isWeightCombo(config2);
+  const isQuickShop = usesQuickShop(config2.layout);
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+    !isQuickShop && /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Progress Bar", expanded: expandedSections == null ? void 0 : expandedSections.progressBar, onToggle: () => toggleSection == null ? void 0 : toggleSection("progressBar"), children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
+      isWeight && /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { as: "p", variant: "bodySm", tone: "subdued", children: "With a tiered progress bar (Offer), the bar shows each tier and what it unlocks, with the messages from Offer. Its style, colours and heading come from here." }),
+      isWeight && /* @__PURE__ */ jsxRuntimeExports.jsx(
+        Select,
+        {
+          label: "Progress style",
+          options: [
+            { label: "Milestones (a dot per tier with its offer)", value: "milestones" },
+            { label: "Bar (thresholds under the bar)", value: "bar" }
+          ],
+          value: config2.tier_progress_style === "bar" ? "bar" : "milestones",
+          onChange: (v) => updateConfig("tier_progress_style", v)
+        }
+      ),
+      isWeight && ColorPickerField2 && /* @__PURE__ */ jsxRuntimeExports.jsx(ColorPickerField2, { label: "Bar Color", value: config2.progress_bar_color || "#111827", onChange: (v) => updateConfig("progress_bar_color", v) }),
+      isWeight && ColorPickerField2 && /* @__PURE__ */ jsxRuntimeExports.jsx(ColorPickerField2, { label: "Unlocked Color", value: config2.progress_success_color || "#16a34a", onChange: (v) => updateConfig("progress_success_color", v) }),
+      isWeight && /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Heading", value: config2.progress_text || "", placeholder: "Your box", onChange: (v) => updateConfig("progress_text", v), autoComplete: "off" }),
+      !isWeight && /* @__PURE__ */ jsxRuntimeExports.jsx(Checkbox, { label: "Show Progress Bar", checked: !!config2.show_progress_bar, onChange: (v) => updateConfig("show_progress_bar", v) }),
+      !isWeight && config2.show_progress_bar && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+        ColorPickerField2 && /* @__PURE__ */ jsxRuntimeExports.jsx(ColorPickerField2, { label: "Progress Bar Color", value: config2.progress_bar_color || "#000000", onChange: (v) => updateConfig("progress_bar_color", v) }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Progress Text", value: config2.progress_text || "", onChange: (v) => updateConfig("progress_text", v), autoComplete: "off", helpText: "Shown near the progress bar" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-section-divider", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "headingSm", as: "h6", children: "Discount Offer" }) }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Discount Threshold", type: "number", value: String(config2.discount_threshold || 5), onChange: (v) => updateConfig("discount_threshold", Math.max(1, Number(v))), autoComplete: "off", helpText: "Items needed to unlock discount" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Limit Reached Message", value: config2.limit_reached_message || "Limit reached! You can only select {{limit}} items.", onChange: (v) => updateConfig("limit_reached_message", v), autoComplete: "off", multiline: 2, helpText: "Use {{limit}} as a placeholder for the max selections number." }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Discount Motivation Text", value: config2.discount_motivation_text || "Add {{remaining}} more items to unlock the discount!", onChange: (v) => updateConfig("discount_motivation_text", v), autoComplete: "off", multiline: 2, helpText: "Use {{remaining}} as a placeholder for the items left to unlock discount." }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Discount Unlocked Text", value: config2.discount_unlocked_text || "Discount Unlocked!", onChange: (v) => updateConfig("discount_unlocked_text", v), autoComplete: "off" })
+      ] })
+    ] }) }),
+    !isQuickShop && /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "AI Settings", expanded: expandedSections == null ? void 0 : expandedSections.aiSettings, onToggle: () => toggleSection == null ? void 0 : toggleSection("aiSettings"), children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx(
+        Checkbox,
+        {
+          label: "Enable AI Suggestions for Customers",
+          checked: !!config2.ai_mode,
+          onChange: (v) => updateConfig("ai_mode", v),
+          helpText: "As shoppers pick items, the live combo page shows a row of other products from this combo that AI picked as the best matches for their choices. Try it here by adding products in the preview; the live page uses it after you save."
+        }
+      ),
+      config2.ai_mode && /* @__PURE__ */ jsxRuntimeExports.jsx(
+        TextField$1,
+        {
+          label: "Suggestions heading",
+          value: config2.ai_suggestions_title ?? "",
+          placeholder: "Pairs well with your picks",
+          onChange: (v) => updateConfig("ai_suggestions_title", v),
+          autoComplete: "off"
+        }
+      )
+    ] }) }),
+    /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Custom CSS", expanded: expandedSections == null ? void 0 : expandedSections.customCss, onToggle: () => toggleSection == null ? void 0 : toggleSection("customCss"), children: /* @__PURE__ */ jsxRuntimeExports.jsx(FormLayout, { children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+      TextField$1,
+      {
+        label: "Custom CSS",
+        value: config2.custom_css || "",
+        onChange: (v) => updateConfig("custom_css", v),
+        autoComplete: "off",
+        multiline: 6,
+        monospaced: true,
+        helpText: "Add custom CSS rules to override styles"
+      }
+    ) }) })
+  ] });
+}
+const AdvancedSection = reactExports.memo(AdvancedSectionComponent);
+const PLAN_KEYS = ["free", "lite", "starter", "growth", "pro", "scale", "enterprise"];
 const PLANS = {
   free: {
     key: "free",
@@ -32428,8 +32670,8 @@ const PLANS = {
     tagline: "Your first sales",
     price: { monthly: 9, annual: 90 },
     rank: 1,
-    ordersUpTo: 200,
-    orderCap: 200,
+    ordersUpTo: 250,
+    orderCap: 250,
     overageRate: 0,
     aiBrixCredits: 20,
     aiBrixOverageRate: 0,
@@ -32456,8 +32698,8 @@ const PLANS = {
     tagline: "Scaling stores",
     price: { monthly: 59, annual: 590 },
     rank: 3,
-    ordersUpTo: 1e3,
-    orderCap: 1e3,
+    ordersUpTo: 2e3,
+    orderCap: 2e3,
     overageRate: 0,
     aiBrixCredits: 60,
     aiBrixOverageRate: 0,
@@ -32470,10 +32712,38 @@ const PLANS = {
     tagline: "High-volume brands",
     price: { monthly: 79, annual: 790 },
     rank: 4,
-    ordersUpTo: 2e3,
-    orderCap: 2e3,
+    ordersUpTo: 5e3,
+    orderCap: 5e3,
     overageRate: 0,
     aiBrixCredits: 90,
+    aiBrixOverageRate: 0,
+    comboTemplateLimit: null,
+    watermarkRemovable: true
+  },
+  scale: {
+    key: "scale",
+    label: "Scale",
+    tagline: "Big catalogues, busy months",
+    price: { monthly: 99, annual: 990 },
+    rank: 5,
+    ordersUpTo: 1e4,
+    orderCap: 1e4,
+    overageRate: 0,
+    aiBrixCredits: 120,
+    aiBrixOverageRate: 0,
+    comboTemplateLimit: null,
+    watermarkRemovable: true
+  },
+  enterprise: {
+    key: "enterprise",
+    label: "Enterprise",
+    tagline: "No order limit",
+    price: { monthly: 199, annual: 1990 },
+    rank: 6,
+    ordersUpTo: null,
+    orderCap: null,
+    overageRate: 0,
+    aiBrixCredits: 200,
     aiBrixOverageRate: 0,
     comboTemplateLimit: null,
     watermarkRemovable: true
@@ -32795,7 +33065,7 @@ function OfferSectionComponent({
   const byWeight = measure === "weight";
   const byValue = measure === "value";
   const [showMore, setShowMore] = reactExports.useState(false);
-  const shownAmount = (n) => byWeight ? formatWeight(n, unit) : byValue ? formatMoney(n, symbol) : formatItems(n);
+  const shownAmount = (n) => byWeight ? formatWeight(n, unit) : byValue ? formatMoney$1(n, symbol) : formatItems(n);
   const { value, errors, warnings } = reactExports.useMemo(() => normalizeWeightPricing(raw), [raw]);
   const errorFor = (field) => {
     var _a2;
@@ -32993,11 +33263,12 @@ function OfferSectionComponent({
     ] })
   ] });
   const weightEditor = /* @__PURE__ */ jsxRuntimeExports.jsxs(BlockStack, { gap: "400", children: [
-    weightStatus && isWeight && /* @__PURE__ */ jsxRuntimeExports.jsxs(Banner, { tone: statusTone(weightStatus), title: weightStatus.verified ? "Box discount is live in checkout" : "Box discount is not live yet", children: [
+    isWeight && !tiers.length && /* @__PURE__ */ jsxRuntimeExports.jsx(Banner, { tone: "info", title: "No offer", children: /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "Shoppers build the box and pay the full price. Add a tier to give a discount." }) }),
+    weightStatus && isWeight && tiers.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsxs(Banner, { tone: statusTone(weightStatus), title: weightStatus.verified ? "Box discount is live in checkout" : "Box discount is not live yet", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: weightStatus.message }),
       unsaved && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "You have changed the pricing. Save to send it to checkout." })
     ] }),
-    !weightStatus && isWeight && /* @__PURE__ */ jsxRuntimeExports.jsx(Banner, { tone: "info", children: /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "Save this combo to set up its box discount in Shopify checkout." }) }),
+    !weightStatus && isWeight && tiers.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsx(Banner, { tone: "info", children: /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "Save this combo to set up its box discount in Shopify checkout." }) }),
     showMeasure && /* @__PURE__ */ jsxRuntimeExports.jsx(
       ChoiceList,
       {
@@ -33025,7 +33296,7 @@ function OfferSectionComponent({
             "Tier ",
             index + 1
           ] }),
-          tiers.length > 1 && /* @__PURE__ */ jsxRuntimeExports.jsx(Button, { variant: "plain", tone: "critical", onClick: () => removeTier(index), children: "Remove" })
+          /* @__PURE__ */ jsxRuntimeExports.jsx(Button, { variant: "plain", tone: "critical", onClick: () => removeTier(index), children: "Remove" })
         ] }),
         /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "cst-grid-2", children: [
           byWeight ? /* @__PURE__ */ jsxRuntimeExports.jsx(
@@ -33093,6 +33364,15 @@ function OfferSectionComponent({
         measure === "quantity" && /* @__PURE__ */ jsxRuntimeExports.jsx(Button, { onClick: addBoxPriceTier, children: `Add "Buy N for ${symbol}X"` })
       ] })
     ] }),
+    tiers.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsx(
+      Checkbox,
+      {
+        label: "Only allow checkout once Tier 1 is unlocked",
+        checked: requiresFirstTier(config2),
+        onChange: (v) => updateConfig(qsDesign ? "qs_require_first_tier" : "require_first_tier", v),
+        helpText: requiresFirstTier(config2) ? "Checkout stays locked until the box reaches Tier 1." : "Shoppers can check out any box. The discount starts at Tier 1; below it they pay the full price."
+      }
+    ),
     qsDesign && /* @__PURE__ */ jsxRuntimeExports.jsx(Button, { variant: "plain", disclosure: showMore ? "up" : "down", onClick: () => setShowMore((v) => !v), children: "More options" }),
     (!qsDesign || showMore) && moreOptions,
     summary && /* @__PURE__ */ jsxRuntimeExports.jsx(Box, { padding: "300", background: "bg-surface-success", borderRadius: "200", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { as: "p", variant: "bodySm", fontWeight: "semibold", children: summary }) }),
@@ -33154,97 +33434,6 @@ function OfferSectionComponent({
   ] }) });
 }
 const OfferSection = reactExports.memo(OfferSectionComponent);
-function AdvancedSectionComponent({
-  config: config2,
-  expandedSections,
-  toggleSection,
-  updateConfig,
-  ColorPickerField: ColorPickerField2,
-  localActiveDiscounts = [],
-  onCreateCoupon,
-  weightStatus,
-  savedWeightHash
-}) {
-  const isWeight = isWeightCombo(config2);
-  const isQuickShop = usesQuickShop(config2.layout);
-  return /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
-    !isQuickShop && /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Progress Bar", expanded: expandedSections == null ? void 0 : expandedSections.progressBar, onToggle: () => toggleSection == null ? void 0 : toggleSection("progressBar"), children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
-      isWeight && /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { as: "p", variant: "bodySm", tone: "subdued", children: "With a tiered progress bar (Offer), the bar shows each tier and what it unlocks, with the messages from Offer. Its style, colours and heading come from here." }),
-      isWeight && /* @__PURE__ */ jsxRuntimeExports.jsx(
-        Select,
-        {
-          label: "Progress style",
-          options: [
-            { label: "Milestones (a dot per tier with its offer)", value: "milestones" },
-            { label: "Bar (thresholds under the bar)", value: "bar" }
-          ],
-          value: config2.tier_progress_style === "bar" ? "bar" : "milestones",
-          onChange: (v) => updateConfig("tier_progress_style", v)
-        }
-      ),
-      isWeight && ColorPickerField2 && /* @__PURE__ */ jsxRuntimeExports.jsx(ColorPickerField2, { label: "Bar Color", value: config2.progress_bar_color || "#111827", onChange: (v) => updateConfig("progress_bar_color", v) }),
-      isWeight && ColorPickerField2 && /* @__PURE__ */ jsxRuntimeExports.jsx(ColorPickerField2, { label: "Unlocked Color", value: config2.progress_success_color || "#16a34a", onChange: (v) => updateConfig("progress_success_color", v) }),
-      isWeight && /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Heading", value: config2.progress_text || "", placeholder: "Your box", onChange: (v) => updateConfig("progress_text", v), autoComplete: "off" }),
-      !isWeight && /* @__PURE__ */ jsxRuntimeExports.jsx(Checkbox, { label: "Show Progress Bar", checked: !!config2.show_progress_bar, onChange: (v) => updateConfig("show_progress_bar", v) }),
-      !isWeight && config2.show_progress_bar && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
-        ColorPickerField2 && /* @__PURE__ */ jsxRuntimeExports.jsx(ColorPickerField2, { label: "Progress Bar Color", value: config2.progress_bar_color || "#000000", onChange: (v) => updateConfig("progress_bar_color", v) }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Progress Text", value: config2.progress_text || "", onChange: (v) => updateConfig("progress_text", v), autoComplete: "off", helpText: "Shown near the progress bar" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "cst-section-divider", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "headingSm", as: "h6", children: "Discount Offer" }) }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Discount Threshold", type: "number", value: String(config2.discount_threshold || 5), onChange: (v) => updateConfig("discount_threshold", Math.max(1, Number(v))), autoComplete: "off", helpText: "Items needed to unlock discount" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Limit Reached Message", value: config2.limit_reached_message || "Limit reached! You can only select {{limit}} items.", onChange: (v) => updateConfig("limit_reached_message", v), autoComplete: "off", multiline: 2, helpText: "Use {{limit}} as a placeholder for the max selections number." }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Discount Motivation Text", value: config2.discount_motivation_text || "Add {{remaining}} more items to unlock the discount!", onChange: (v) => updateConfig("discount_motivation_text", v), autoComplete: "off", multiline: 2, helpText: "Use {{remaining}} as a placeholder for the items left to unlock discount." }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx(TextField$1, { label: "Discount Unlocked Text", value: config2.discount_unlocked_text || "Discount Unlocked!", onChange: (v) => updateConfig("discount_unlocked_text", v), autoComplete: "off" })
-      ] })
-    ] }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx("div", { "data-tour": "combo-discount", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
-      OfferSection,
-      {
-        config: config2,
-        updateConfig,
-        expanded: expandedSections == null ? void 0 : expandedSections.discount,
-        onToggle: () => toggleSection == null ? void 0 : toggleSection("discount"),
-        localActiveDiscounts,
-        onCreateCoupon,
-        weightStatus,
-        savedWeightHash
-      }
-    ) }),
-    !isQuickShop && /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "AI Settings", expanded: expandedSections == null ? void 0 : expandedSections.aiSettings, onToggle: () => toggleSection == null ? void 0 : toggleSection("aiSettings"), children: /* @__PURE__ */ jsxRuntimeExports.jsxs(FormLayout, { children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        Checkbox,
-        {
-          label: "Enable AI Suggestions for Customers",
-          checked: !!config2.ai_mode,
-          onChange: (v) => updateConfig("ai_mode", v),
-          helpText: "As shoppers pick items, the live combo page shows a row of other products from this combo that AI picked as the best matches for their choices. Try it here by adding products in the preview; the live page uses it after you save."
-        }
-      ),
-      config2.ai_mode && /* @__PURE__ */ jsxRuntimeExports.jsx(
-        TextField$1,
-        {
-          label: "Suggestions heading",
-          value: config2.ai_suggestions_title ?? "",
-          placeholder: "Pairs well with your picks",
-          onChange: (v) => updateConfig("ai_suggestions_title", v),
-          autoComplete: "off"
-        }
-      )
-    ] }) }),
-    /* @__PURE__ */ jsxRuntimeExports.jsx(SectionCard, { title: "Custom CSS", expanded: expandedSections == null ? void 0 : expandedSections.customCss, onToggle: () => toggleSection == null ? void 0 : toggleSection("customCss"), children: /* @__PURE__ */ jsxRuntimeExports.jsx(FormLayout, { children: /* @__PURE__ */ jsxRuntimeExports.jsx(
-      TextField$1,
-      {
-        label: "Custom CSS",
-        value: config2.custom_css || "",
-        onChange: (v) => updateConfig("custom_css", v),
-        autoComplete: "off",
-        multiline: 6,
-        monospaced: true,
-        helpText: "Add custom CSS rules to override styles"
-      }
-    ) }) })
-  ] });
-}
-const AdvancedSection = reactExports.memo(AdvancedSectionComponent);
 function ColorField({ label, value, onChange, error, allowEmpty = false, fallback, helpText, labelHidden }) {
   const current = typeof value === "string" ? value : "";
   const [draft, setDraft] = reactExports.useState(current);
@@ -33430,7 +33619,7 @@ const SETTINGS_INDEX = [
   { label: "Variant selector", category: "style", section: "variants", kw: "variant dropdown select" },
   { label: "Buttons (add / checkout)", category: "style", section: "buttons", kw: "button add to cart checkout buy color reset" },
   { label: "Progress bar", category: "advanced", section: "progressBar", kw: "progress bar discount threshold motivation" },
-  { label: "Offer: coupon or weight pricing", category: "advanced", section: "discount", kw: "coupon discount offer weight box kg gram tier price pricing quantity value spend items measure" },
+  { label: "Offer: box tiers or coupon", category: "layout", section: "discount", kw: "coupon discount offer weight box kg gram tier tiers price pricing quantity value spend items measure" },
   { label: "Quick Shop: filters", category: "layout", section: "qsFilters", kw: "filter chip tag type brand vendor sort stock quick shop" },
   { label: "Quick Shop: product cards", category: "layout", section: "qsCards", kw: "card columns badge eyebrow compare off quick shop" },
   { label: "Quick Shop: top progress", category: "style", section: "qsProgress", kw: "progress milestone steps bar sticky icons quick shop" },
@@ -33448,6 +33637,7 @@ function BuilderSidebarComponent({
   expandedSections,
   toggleSection,
   collections,
+  pageProducts,
   updateConfig,
   getStyleKey,
   stepErrors,
@@ -33639,6 +33829,19 @@ function BuilderSidebarComponent({
               generateStepFieldSuggestion
             }
           ),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { "data-tour": "combo-discount", children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+            OfferSection,
+            {
+              config: config2,
+              updateConfig,
+              expanded: expandedSections.discount,
+              onToggle: () => toggleSection("discount"),
+              localActiveDiscounts,
+              onCreateCoupon,
+              weightStatus,
+              savedWeightHash
+            }
+          ) }),
           usesQuickShop(config2.layout) && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
             /* @__PURE__ */ jsxRuntimeExports.jsx(
               BannerSection,
@@ -33652,7 +33855,7 @@ function BuilderSidebarComponent({
               }
             ),
             /* @__PURE__ */ jsxRuntimeExports.jsx(QuickShopProductsSection, { config: config2, updateConfig, expanded: expandedSections.qsProducts, onToggle: () => toggleSection("qsProducts") }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx(QuickShopFiltersSection, { config: config2, updateConfig, expanded: expandedSections.qsFilters, onToggle: () => toggleSection("qsFilters"), collections, PxField: PxField2 }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx(QuickShopFiltersSection, { config: config2, updateConfig, expanded: expandedSections.qsFilters, onToggle: () => toggleSection("qsFilters"), collections, PxField: PxField2, pageProducts }),
             /* @__PURE__ */ jsxRuntimeExports.jsx(QuickShopCardsSection, { config: config2, updateConfig, expanded: expandedSections.qsCards, onToggle: () => toggleSection("qsCards"), PxField: PxField2 })
           ] }),
           !usesQuickShop(config2.layout) && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
@@ -33776,11 +33979,7 @@ function BuilderSidebarComponent({
             expandedSections,
             toggleSection,
             updateConfig,
-            ColorPickerField: ColorPickerField2,
-            localActiveDiscounts,
-            onCreateCoupon,
-            weightStatus,
-            savedWeightHash
+            ColorPickerField: ColorPickerField2
           }
         )
       ] })
@@ -33809,7 +34008,8 @@ function BuilderActionBar({
   onAiGenerate,
   canPreview,
   issueCount = 0,
-  saveDisabled = false
+  saveDisabled = false,
+  draftNote = ""
 }) {
   const status = saveStatus ? STATUS[saveStatus] : null;
   return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bac-actionbar", children: [
@@ -33845,6 +34045,7 @@ function BuilderActionBar({
         /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "bac-ab-dot", style: { background: "#c4c8cd" } }),
         "Not saved yet"
       ] }),
+      draftNote && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "bac-ab-status", "data-testid": "combo-draft-note", style: { color: "#6d7175", fontWeight: 500 }, children: draftNote }),
       issueCount > 0 && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "bac-ab-issues", children: [
         /* @__PURE__ */ jsxRuntimeExports.jsx(Icon, { source: SvgAlertCircleIcon }),
         issueCount,
@@ -34415,7 +34616,7 @@ function BrixSwatch({ hex, children }) {
 }
 const LazyMarkdown = reactExports.lazy(async () => {
   const [{ default: ReactMarkdown }, { default: remarkGfm }] = await Promise.all([
-    __vitePreload(() => import("./index-DQ-S4hZr.js"), true ? __vite__mapDeps([0,1]) : void 0),
+    __vitePreload(() => import("./index-DJEcDR5v.js"), true ? __vite__mapDeps([0,1]) : void 0),
     __vitePreload(() => import("./index-DjYGdUn3.js"), true ? __vite__mapDeps([2,1]) : void 0)
   ]);
   return {
@@ -34535,7 +34736,7 @@ function ThemeColorsWidget({ palette, onApply }) {
 }
 const TRAILING_ZERO_DECIMALS_RE = /[.,]00(?=\D*$)/;
 function formatMoneyWhole(value, options) {
-  const out = formatMoney$1(value, options);
+  const out = formatMoney(value, options);
   return Number.isInteger(Number(value)) ? out.replace(TRAILING_ZERO_DECIMALS_RE, "") : out;
 }
 function pctChange(curr, prev) {
@@ -35688,7 +35889,8 @@ function BrixBar({
     ] }) }, msg.id);
   }
   const outerInlineStyle = { width: "100%", maxWidth: cfg.maxWidth, margin: center ?? false ? "0 auto" : void 0 };
-  const outerFloatStyle = side === "left" ? { position: "fixed", bottom: 20, left: leftNavOffset, right: "calc(45% + 20px)", zIndex } : { position: "fixed", bottom: 20, left: "50%", transform: "translateX(-50%)", width: "calc(100% - 40px)", maxWidth: cfg.maxWidth, zIndex };
+  const floatBottom = "var(--brix-bar-bottom, 80px)";
+  const outerFloatStyle = side === "left" ? { position: "fixed", bottom: floatBottom, left: leftNavOffset, right: "calc(45% + 20px)", zIndex } : { position: "fixed", bottom: floatBottom, left: "calc(50% - var(--brix-guide-space, 0px) / 2)", transform: "translateX(-50%)", width: "calc(100% - 40px - var(--brix-guide-space, 0px))", maxWidth: cfg.maxWidth, zIndex };
   const outerStyle = floating ? outerFloatStyle : outerInlineStyle;
   const panelHead = /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "bxb-panel-head", children: [
     /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "bxb-panel-icon", children: /* @__PURE__ */ jsxRuntimeExports.jsx("svg", { width: "13", height: "13", viewBox: "0 0 14 14", fill: "none", stroke: "#fff", strokeWidth: "1.8", children: /* @__PURE__ */ jsxRuntimeExports.jsx("path", { d: "M7 2l1 3 3 1-3 1-1 3-1-3-3-1 3-1 1-3z" }) }) }),
@@ -35881,9 +36083,12 @@ function BrixBar({
 }
 const EXTENSION_UUID = "c57aa0a4-9f48-795d-3a28-d57b2bbe1419dcaa27cf";
 const CART_DRAWER_EMBED_HANDLE = "cart_drawer";
-const CART_DRAWER_EMBED_NAME = "Custom Cart Drawer";
+const CART_DRAWER_EMBED_NAME = "BRIX Cart & Combo";
 function cartDrawerEmbedEditorUrl(shop) {
-  return `https://${shop}/admin/themes/current/editor?context=apps&activateAppId=${EXTENSION_UUID}/${CART_DRAWER_EMBED_HANDLE}`;
+  return appEmbedEditorUrl(shop, CART_DRAWER_EMBED_HANDLE);
+}
+function appEmbedEditorUrl(shop, handle) {
+  return `https://${shop}/admin/themes/current/editor?context=apps&activateAppId=${EXTENSION_UUID}/${handle}`;
 }
 function EmbedSteps() {
   return /* @__PURE__ */ jsxRuntimeExports.jsxs(BlockStack, { gap: "200", children: [
@@ -35930,8 +36135,21 @@ function CartDrawerEmbedModal({ open, checked, editorUrl, onContinue }) {
     }
   );
 }
+const SIDEKICK_SPACE_FALLBACK = 80;
+function sidekickSpace() {
+  if (typeof window === "undefined" || typeof document === "undefined") return SIDEKICK_SPACE_FALLBACK;
+  const raw = parseFloat(window.getComputedStyle(document.documentElement).getPropertyValue("--brix-sidekick-space"));
+  return Number.isFinite(raw) && raw >= 0 ? raw : SIDEKICK_SPACE_FALLBACK;
+}
+const useIsoLayoutEffect = typeof window !== "undefined" ? reactExports.useLayoutEffect : reactExports.useEffect;
 function TourPointer({ element, stepNumber, totalSteps, title, children, nextLabel = "Next", onNext, onBack, canGoBack, onSkip, nextDisabled = false, hideNext = false, centered = false }) {
   const [rect, setRect] = reactExports.useState(null);
+  const cardRef = reactExports.useRef(null);
+  const [cardH, setCardH] = reactExports.useState(0);
+  useIsoLayoutEffect(() => {
+    const h = cardRef.current ? cardRef.current.offsetHeight : 0;
+    if (h && h !== cardH) setCardH(h);
+  });
   reactExports.useEffect(() => {
     setRect(null);
     if (!element) return void 0;
@@ -35957,24 +36175,26 @@ function TourPointer({ element, stepNumber, totalSteps, title, children, nextLab
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const cardWidth = centered ? Math.min(460, vw - 32) : 320;
-  const cardHeight = 170;
   const margin = 16;
+  const floor = vh - Math.max(margin, sidekickSpace());
+  const maxCardHeight = Math.max(120, floor - margin);
+  const cardHeight = Math.min(cardH || (centered ? 320 : 170), maxCardHeight);
   let cardTop;
   let cardLeft;
   if (centered) {
-    cardTop = Math.max(margin, (vh - 320) / 2);
+    cardTop = Math.max(margin, Math.min((vh - cardHeight) / 2, floor - cardHeight));
     cardLeft = (vw - cardWidth) / 2;
   } else {
-    const below = vh - rect.bottom;
+    const below = floor - rect.bottom;
     const above = rect.top;
     if (rect.height > vh * 0.6) {
       cardTop = margin;
       cardLeft = vw - cardWidth - margin;
     } else {
-      if (below >= cardHeight + margin) cardTop = rect.bottom + 12;
+      if (below >= cardHeight + 12) cardTop = rect.bottom + 12;
       else if (above >= cardHeight + margin) cardTop = rect.top - cardHeight - 12;
-      else cardTop = vh - cardHeight - margin;
-      cardTop = Math.max(margin, Math.min(cardTop, vh - cardHeight - margin));
+      else cardTop = floor - cardHeight;
+      cardTop = Math.max(margin, Math.min(cardTop, floor - cardHeight));
       cardLeft = Math.min(Math.max(rect.left, margin), vw - cardWidth - margin);
     }
   }
@@ -36001,6 +36221,7 @@ function TourPointer({ element, stepNumber, totalSteps, title, children, nextLab
     /* @__PURE__ */ jsxRuntimeExports.jsxs(
       "div",
       {
+        ref: cardRef,
         role: "dialog",
         "aria-label": title,
         "data-testid": "tour-card",
@@ -36009,6 +36230,9 @@ function TourPointer({ element, stepNumber, totalSteps, title, children, nextLab
           top: cardTop,
           left: cardLeft,
           width: cardWidth,
+          maxHeight: maxCardHeight,
+          overflowY: "auto",
+          boxSizing: "border-box",
           background: "#202223",
           color: "#fff",
           borderRadius: 12,
@@ -36090,8 +36314,8 @@ const COMBO_TOUR_STEPS = [
     page: "builder",
     target: '[data-tour="combo-discount"]',
     beforeStep: "discount",
-    title: "Add a discount",
-    body: "Under Offer, turn on the coupon to reward shoppers who build a bundle. Pick an existing discount, or create a new one right here."
+    title: "Set your offer",
+    body: "Under Offer, right below your collections, set the tiers: what shoppers get as their box fills up, like 5% off at 2 items and 10% off at 4. Older designs can use a coupon here instead."
   },
   {
     id: "save",
@@ -36142,6 +36366,22 @@ function nextStepOnPage(from, dir, page) {
     if (COMBO_TOUR_STEPS[i].page === page) return i;
   }
   return -1;
+}
+const GUIDE_REVEAL_EVENT = "brix:guide-reveal";
+function guideOwnsModule(moduleId) {
+  return typeof window !== "undefined" && window.__brixGuideModule === moduleId;
+}
+function useGuideReveal(handler) {
+  const ref = reactExports.useRef(handler);
+  ref.current = handler;
+  reactExports.useEffect(() => {
+    const onReveal = (event) => {
+      var _a, _b;
+      if ((_a = event == null ? void 0 : event.detail) == null ? void 0 : _a.id) (_b = ref.current) == null ? void 0 : _b.call(ref, event.detail.id);
+    };
+    window.addEventListener(GUIDE_REVEAL_EVENT, onReveal);
+    return () => window.removeEventListener(GUIDE_REVEAL_EVENT, onReveal);
+  }, []);
 }
 const TARGET_WAIT_MS = 4e3;
 function useTourState() {
@@ -36273,7 +36513,7 @@ function ComboSetupTour({ page, shop, beforeStep }) {
     document.addEventListener("click", onClick, true);
     return () => document.removeEventListener("click", onClick, true);
   }, [ownsStep, step, advance]);
-  if (!ownsStep) return null;
+  if (!ownsStep || guideOwnsModule("combo")) return null;
   if (step.kind === "embed") {
     return /* @__PURE__ */ jsxRuntimeExports.jsx(
       EmbedStep,
@@ -36326,10 +36566,10 @@ function WeightMeter({ view, box, config: config2 = {}, style }) {
     /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 12, marginBottom: 10, color: textColor }, children: [
       /* @__PURE__ */ jsxRuntimeExports.jsx("span", { style: { fontSize: 13, fontWeight: 700, letterSpacing: "0.4px", textTransform: "uppercase" }, children: heading }),
       /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { style: { fontSize: 15, fontWeight: 800, fontVariantNumeric: "tabular-nums" }, children: [
-        formatAmount(fmtView, amount, box.decimals),
+        formatAmount$1(fmtView, amount, box.decimals),
         showMax && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { style: { fontWeight: 500, color: "#6b7280" }, children: [
           " / ",
-          formatAmount(fmtView, view.maxGrams, box.decimals),
+          formatAmount$1(fmtView, view.maxGrams, box.decimals),
           " max"
         ] })
       ] })
@@ -36702,6 +36942,114 @@ function AppSaveBar({ id, open, onSave, onDiscard, saving = false }) {
     /* @__PURE__ */ jsxRuntimeExports.jsx("button", { onClick: onDiscard, disabled: saving, children: "Discard" })
   ] });
 }
+const AUTOSAVE_DELAY_MS = 600;
+function localDraftKey(prefix, shop, id) {
+  return `${prefix}:${shop || "shop"}:${id || "new"}`;
+}
+function readLocalDraft(key) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !parsed.form) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+function writeDraft(key, form) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), form }));
+  } catch {
+  }
+}
+function removeLocalDraft(key) {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+  }
+}
+function useLocalDraft(key, form, initial, serverUpdatedAt = null, { warnOnLeave = true } = {}) {
+  const [baselineJson, setBaselineJson] = reactExports.useState(() => JSON.stringify(initial));
+  const [pendingDraft, setPendingDraft] = reactExports.useState(null);
+  const [checked, setChecked] = reactExports.useState(false);
+  const [lastAutosave, setLastAutosave] = reactExports.useState(null);
+  const formJson = JSON.stringify(form);
+  const dirty = formJson !== baselineJson;
+  const keyRef = reactExports.useRef(key);
+  keyRef.current = key;
+  const latestRef = reactExports.useRef(null);
+  const droppedRef = reactExports.useRef(null);
+  reactExports.useEffect(() => {
+    const stored = readLocalDraft(key);
+    const stale = stored && serverUpdatedAt && stored.savedAt <= serverUpdatedAt;
+    const identical = stored && JSON.stringify(stored.form) === baselineJson;
+    if (stale || identical) removeLocalDraft(key);
+    setPendingDraft(stored && !stale && !identical ? stored : null);
+    setChecked(true);
+  }, [key]);
+  reactExports.useEffect(() => {
+    if (!checked || pendingDraft || droppedRef.current === formJson) return void 0;
+    if (!dirty) {
+      removeLocalDraft(keyRef.current);
+      return void 0;
+    }
+    const timer = setTimeout(() => {
+      writeDraft(keyRef.current, JSON.parse(formJson));
+      setLastAutosave(Date.now());
+    }, AUTOSAVE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [formJson, dirty, checked, pendingDraft]);
+  latestRef.current = { formJson, dirty, checked, pendingDraft };
+  reactExports.useEffect(() => {
+    const flush = () => {
+      const now = latestRef.current;
+      if (!now || !now.checked || now.pendingDraft || !now.dirty || droppedRef.current === now.formJson) return;
+      writeDraft(keyRef.current, JSON.parse(now.formJson));
+    };
+    window.addEventListener("pagehide", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      flush();
+    };
+  }, []);
+  reactExports.useEffect(() => {
+    if (!dirty || !warnOnLeave) return void 0;
+    const handler = (event) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [dirty, warnOnLeave]);
+  const discardDraft = reactExports.useCallback(() => {
+    removeLocalDraft(keyRef.current);
+    setPendingDraft(null);
+  }, []);
+  const takeDraft = reactExports.useCallback(() => {
+    const draft = pendingDraft;
+    setPendingDraft(null);
+    return draft;
+  }, [pendingDraft]);
+  const markSaved = reactExports.useCallback((savedForm) => {
+    removeLocalDraft(keyRef.current);
+    setBaselineJson(JSON.stringify(savedForm));
+    setLastAutosave(null);
+  }, []);
+  const rebase = reactExports.useCallback((startForm) => {
+    setBaselineJson(JSON.stringify(startForm));
+  }, []);
+  const dropChanges = reactExports.useCallback(() => {
+    var _a;
+    droppedRef.current = ((_a = latestRef.current) == null ? void 0 : _a.formJson) ?? null;
+    removeLocalDraft(keyRef.current);
+    setPendingDraft(null);
+    setLastAutosave(null);
+  }, []);
+  const clearKey = reactExports.useCallback((otherKey) => removeLocalDraft(otherKey), []);
+  return { dirty, checked, pendingDraft, lastAutosave, discardDraft, takeDraft, markSaved, rebase, dropChanges, clearKey };
+}
+const COMBO_DRAFT_PREFIX = "brix-combo-draft";
 function IconCheck() {
   return /* @__PURE__ */ jsxRuntimeExports.jsx("svg", { width: "1em", height: "1em", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "3", strokeLinecap: "round", strokeLinejoin: "round", style: { display: "block" }, children: /* @__PURE__ */ jsxRuntimeExports.jsx("polyline", { points: "4 12 10 18 20 6" }) });
 }
@@ -37482,12 +37830,13 @@ const TEMPLATE_CATALOGUE = [
     ]
   }
 ];
+const catalogueFor = (layout) => TEMPLATE_CATALOGUE.find((t) => LAYOUT_MAP[t.id] === layout) || null;
 function Customize() {
   const [resetKey, setResetKey] = reactExports.useState(0);
   return /* @__PURE__ */ jsxRuntimeExports.jsx(CustomizeEditor, { onDiscard: () => setResetKey((k) => k + 1) }, resetKey);
 }
 function CustomizeEditor({ onDiscard }) {
-  var _a;
+  var _a, _b, _c, _d, _e;
   const shopify2 = useAppBridge();
   const { symbol: currencySymbol } = useCurrency();
   const { canPublishFeature: canPublishFeature2 } = usePlan();
@@ -37537,6 +37886,8 @@ function CustomizeEditor({ onDiscard }) {
   const discountFetcher = useFetcher();
   const saveFetcher = useFetcher();
   const lastSaveActionRef = reactExports.useRef("save");
+  const draftApiRef = reactExports.useRef(null);
+  const submittedFormRef = reactExports.useRef(null);
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const embedFetcher = useFetcher();
@@ -37560,7 +37911,7 @@ function CustomizeEditor({ onDiscard }) {
     return () => clearTimeout(timer);
   }, [awaitingEmbedCheck, embedFetcher.state, embedFetcher.data, navigate]);
   reactExports.useEffect(() => {
-    var _a2, _b, _c, _d;
+    var _a2, _b2, _c2, _d2, _e2;
     if (saveFetcher.data !== void 0) {
       console.log(
         "[Customize] Server response from /api/bundle-templates:",
@@ -37568,8 +37919,9 @@ function CustomizeEditor({ onDiscard }) {
       );
     }
     if ((_a2 = saveFetcher.data) == null ? void 0 : _a2.weightPricing) setWeightStatus(saveFetcher.data.weightPricing);
-    if ((_b = saveFetcher.data) == null ? void 0 : _b.success) {
+    if ((_b2 = saveFetcher.data) == null ? void 0 : _b2.success) {
       setSaveStatus("saved");
+      if (submittedFormRef.current) (_c2 = draftApiRef.current) == null ? void 0 : _c2.markSaved(submittedFormRef.current);
       setSavedWeightHash(pendingWeightHashRef.current);
       shopify2.toast.show(
         saveFetcher.data.message || "Template saved successfully!"
@@ -37583,9 +37935,9 @@ function CustomizeEditor({ onDiscard }) {
         return;
       }
       setAwaitingEmbedCheck(true);
-    } else if ((_c = saveFetcher.data) == null ? void 0 : _c.error) {
+    } else if ((_d2 = saveFetcher.data) == null ? void 0 : _d2.error) {
       setSaveStatus("error");
-      if ((_d = saveFetcher.data) == null ? void 0 : _d.pageHandleConflict) {
+      if ((_e2 = saveFetcher.data) == null ? void 0 : _e2.pageHandleConflict) {
         setPublishType("existing");
         setPageError(saveFetcher.data.error);
         setSaveModalOpen(true);
@@ -37602,7 +37954,7 @@ function CustomizeEditor({ onDiscard }) {
   }));
   const valueBoxMigrated = Boolean(((_a = initialTemplate == null ? void 0 : initialTemplate.config) == null ? void 0 : _a.layout) === QUICK_SHOP_LAYOUT && initialTemplate.config.weight_pricing && measureOf(initialTemplate.config.weight_pricing) !== "value");
   reactExports.useEffect(() => {
-    if (valueBoxMigrated) shopify2.toast.show("This combo is now a Value Box, priced by how much the box costs. Check its tiers under Advanced → Offer, then save.", { duration: 1e4 });
+    if (valueBoxMigrated) shopify2.toast.show("This combo is now a Value Box, priced by how much the box costs. Check its tiers under Layout → Offer, then save.", { duration: 1e4 });
   }, []);
   const [previewDevice, setPreviewDevice] = reactExports.useState("desktop");
   const [saveModalOpen, setSaveModalOpen] = reactExports.useState(false);
@@ -37618,6 +37970,18 @@ function CustomizeEditor({ onDiscard }) {
     }
     setSaveStatus((prev) => prev === "saved" ? "unsaved" : prev);
   }, [config2, saveTitle]);
+  const [draftStart] = reactExports.useState(() => ({ config: config2, title: saveTitle }));
+  const draftForm = reactExports.useMemo(() => ({ config: config2, title: saveTitle }), [config2, saveTitle]);
+  const [restoreOnOpen] = reactExports.useState(() => searchParams.get("draft") === "restore");
+  const draft = useLocalDraft(
+    localDraftKey(COMBO_DRAFT_PREFIX, shop, initialTemplate == null ? void 0 : initialTemplate.id),
+    draftForm,
+    draftStart,
+    restoreOnOpen ? null : (initialTemplate == null ? void 0 : initialTemplate.updatedAt) || null,
+    { warnOnLeave: false }
+  );
+  draftApiRef.current = draft;
+  const draftRebasedRef = reactExports.useRef(initialTemplate ? "saved" : null);
   const slugifyTitle = (title) => (title || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   const [publishToPage, setPublishToPage] = reactExports.useState(true);
   const [targetPageTitleTouched, setTargetPageTitleTouched] = reactExports.useState(false);
@@ -37638,7 +38002,7 @@ function CustomizeEditor({ onDiscard }) {
   const [isActive, setIsActive] = reactExports.useState((initialTemplate == null ? void 0 : initialTemplate.active) || false);
   const [initTemplateId, setInitTemplateId] = reactExports.useState(initialTemplate == null ? void 0 : initialTemplate.id);
   reactExports.useEffect(() => {
-    var _a2;
+    var _a2, _b2, _c2;
     if (initialTemplate) {
       if (initialTemplate.id !== initTemplateId) {
         setInitTemplateId(initialTemplate.id);
@@ -37647,8 +38011,10 @@ function CustomizeEditor({ onDiscard }) {
           ...initialTemplate.config || {}
         }));
         setSaveTitle(initialTemplate.title || "Untitled Template");
+        draftRebasedRef.current = "saved";
+        (_a2 = draftApiRef.current) == null ? void 0 : _a2.rebase({ config: { ...DEFAULT_COMBO_CONFIG, ...initialTemplate.config || {} }, title: initialTemplate.title || "Untitled Template" });
         setIsActive(initialTemplate.active || false);
-        setPickedLayout(((_a2 = initialTemplate.config) == null ? void 0 : _a2.layout) || "layout1");
+        setPickedLayout(((_b2 = initialTemplate.config) == null ? void 0 : _b2.layout) || "layout1");
         setPublishType(initialTemplate.page_id ? "existing" : "new");
         setSelectedPageId(initialTemplate.page_id || "");
         setTargetPageTitle(initialTemplate.title || "Untitled Template");
@@ -37662,6 +38028,8 @@ function CustomizeEditor({ onDiscard }) {
         setInitTemplateId(void 0);
         setConfig(DEFAULT_COMBO_CONFIG);
         setSaveTitle("Untitled Template");
+        draftRebasedRef.current = null;
+        (_c2 = draftApiRef.current) == null ? void 0 : _c2.rebase({ config: DEFAULT_COMBO_CONFIG, title: "Untitled Template" });
         setIsActive(false);
         setPickedLayout(null);
         setPublishType("new");
@@ -38003,6 +38371,50 @@ function CustomizeEditor({ onDiscard }) {
     [navigate, searchParams]
   );
   reactExports.useEffect(() => {
+    if (initialTemplate || !pickedLayout || config2.layout !== pickedLayout) return;
+    if (draftRebasedRef.current === pickedLayout) return;
+    draftRebasedRef.current = pickedLayout;
+    draft.rebase({ config: config2, title: saveTitle });
+  }, [pickedLayout, config2.layout]);
+  const restoreDraft = () => {
+    var _a2;
+    const stored = draft.takeDraft();
+    if (!((_a2 = stored == null ? void 0 : stored.form) == null ? void 0 : _a2.config)) return;
+    const next = { ...DEFAULT_COMBO_CONFIG, ...stored.form.config };
+    if (!initialTemplate) {
+      draftRebasedRef.current = next.layout;
+      const card = catalogueFor(next.layout);
+      if (card && pickedLayout !== next.layout) handlePickLayout(card.id);
+      else if (!pickedLayout) setPickedLayout(next.layout);
+    }
+    setConfig(next);
+    if (typeof stored.form.title === "string") setSaveTitle(stored.form.title);
+    setFormKey((k) => k + 1);
+    shopify2.toast.show("Draft restored. It stays in this browser until you save the template.");
+  };
+  const autoRestoreRef = reactExports.useRef(restoreOnOpen);
+  reactExports.useEffect(() => {
+    if (!autoRestoreRef.current || !draft.checked) return;
+    autoRestoreRef.current = false;
+    if (draft.pendingDraft) restoreDraft();
+  }, [draft.checked, draft.pendingDraft]);
+  const draftBanner = draft.pendingDraft ? /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { margin: "0 0 12px" }, children: /* @__PURE__ */ jsxRuntimeExports.jsx(
+    Banner,
+    {
+      tone: "info",
+      title: initialTemplate ? "Unsaved changes found" : "Unsaved combo found",
+      action: { content: "Restore draft", onAction: restoreDraft },
+      secondaryAction: { content: "Discard draft", onAction: draft.discardDraft },
+      children: /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { children: [
+        initialTemplate ? "You changed this combo in this browser" : `You started a ${((_d = catalogueFor((_c = (_b = draft.pendingDraft.form) == null ? void 0 : _b.config) == null ? void 0 : _c.layout)) == null ? void 0 : _d.title) || "combo"}${((_e = draft.pendingDraft.form) == null ? void 0 : _e.title) && draft.pendingDraft.form.title !== "Untitled Template" ? ` (“${draft.pendingDraft.form.title}”)` : ""} in this browser`,
+        " ",
+        "on ",
+        new Date(draft.pendingDraft.savedAt).toLocaleString(),
+        " and left without saving. It isn't saved or live."
+      ] })
+    }
+  ) }) : null;
+  reactExports.useEffect(() => {
     const numSteps = Number(config2.max_selections || 3);
     const handles = [];
     for (let i = 1; i <= numSteps; i++) {
@@ -38107,10 +38519,13 @@ function CustomizeEditor({ onDiscard }) {
   }, []);
   const tourBeforeStep = reactExports.useCallback((stepId) => {
     if (stepId === "discount") {
-      setActiveCategory("advanced");
+      setActiveCategory("layout");
       setExpandedSections((prev) => onlyOpen(prev, "discount"));
     }
   }, [onlyOpen]);
+  useGuideReveal((id) => {
+    if (id === "combo-discount") tourBeforeStep("discount");
+  });
   const SECTION_CATEGORY = {
     general: "layout",
     banner: "layout",
@@ -38121,8 +38536,8 @@ function CustomizeEditor({ onDiscard }) {
     buttons: "style",
     variants: "style",
     collectionTabsStyles: "style",
+    discount: "layout",
     progressBar: "advanced",
-    discount: "advanced",
     aiSettings: "advanced",
     customCss: "advanced",
     qsFilters: "layout",
@@ -38139,7 +38554,7 @@ function CustomizeEditor({ onDiscard }) {
       const content = document.querySelector(".cst-sidebar-content");
       if (content) content.scrollTop = 0;
       const cards = document.querySelectorAll(".cst-section-card");
-      const orderMap = usesQuickShop(config2.layout) ? { layout: ["general", "banner", "qsFilters", "qsCards"], style: ["content", "qsProgress", "qsBar", "qsColors"], advanced: ["discount", "customCss"] } : { layout: ["general", "banner", "products", "content"], style: ["content", "productCard", "collectionTabsStyles", "previewBar", "variants", "buttons"], advanced: ["progressBar", "discount", "aiSettings", "customCss"] };
+      const orderMap = usesQuickShop(config2.layout) ? { layout: ["general", "discount", "banner", "qsProducts", "qsFilters", "qsCards"], style: ["content", "loader", "qsProgress", "qsBar", "qsColors"], advanced: ["customCss"] } : { layout: [...isClassicLayout(config2.layout) ? ["design"] : [], "general", "discount", "banner", "products"], style: ["content", "productCard", "collectionTabsStyles", "previewBar", "variants", "buttons"], advanced: ["progressBar", "aiSettings", "customCss"] };
       const idx = (orderMap[category] || []).indexOf(sectionKey);
       const target = cards[Math.max(0, idx)];
       if (target) {
@@ -38152,7 +38567,7 @@ function CustomizeEditor({ onDiscard }) {
   }, [setActiveCategory, onlyOpen, config2.layout]);
   const generateAiSuggestion = reactExports.useCallback(
     async (requestedTarget) => {
-      var _a2, _b;
+      var _a2, _b2;
       const currentTitle = String(config2.collection_title || "").trim();
       const currentDescription = String(
         config2.collection_description || ""
@@ -38209,7 +38624,7 @@ function CustomizeEditor({ onDiscard }) {
         if ((_a2 = payload == null ? void 0 : payload.data) == null ? void 0 : _a2.title) {
           updateConfig("collection_title", payload.data.title);
         }
-        if ((_b = payload == null ? void 0 : payload.data) == null ? void 0 : _b.description) {
+        if ((_b2 = payload == null ? void 0 : payload.data) == null ? void 0 : _b2.description) {
           updateConfig("collection_description", payload.data.description);
         }
         const message = effectiveTarget === "both" ? "AI Sparkle updated title and description." : requestedTarget === "title" ? "AI Sparkle updated collection title." : "AI Sparkle updated collection description.";
@@ -38230,7 +38645,7 @@ function CustomizeEditor({ onDiscard }) {
   );
   const generateStepFieldSuggestion = reactExports.useCallback(
     async (step, field) => {
-      var _a2, _b;
+      var _a2, _b2;
       const loadingKey = `${step}_${field}`;
       const collectionHandle = config2[`step_${step}_collection`] || "";
       const collectionTitle = ((_a2 = collections.find((col) => col.handle === collectionHandle)) == null ? void 0 : _a2.title) || "";
@@ -38267,7 +38682,7 @@ function CustomizeEditor({ onDiscard }) {
             (payload == null ? void 0 : payload.providerMessage) || (payload == null ? void 0 : payload.error) || "Unable to generate AI suggestion right now."
           );
         }
-        const stepData = Array.isArray((_b = payload == null ? void 0 : payload.data) == null ? void 0 : _b.steps) ? payload.data.steps.find((item) => Number(item == null ? void 0 : item.step) === step) : null;
+        const stepData = Array.isArray((_b2 = payload == null ? void 0 : payload.data) == null ? void 0 : _b2.steps) ? payload.data.steps.find((item) => Number(item == null ? void 0 : item.step) === step) : null;
         if (!stepData) {
           throw new Error("No AI suggestion returned for this step.");
         }
@@ -38298,7 +38713,7 @@ function CustomizeEditor({ onDiscard }) {
   );
   reactExports.useCallback(
     async (step) => {
-      var _a2, _b;
+      var _a2, _b2;
       setCollectionAiLoading((prev) => ({ ...prev, [step]: true }));
       try {
         const numSteps = Number(config2.num_steps) || 3;
@@ -38327,7 +38742,7 @@ function CustomizeEditor({ onDiscard }) {
           );
         }
         const suggestedHandle = (_a2 = payload == null ? void 0 : payload.data) == null ? void 0 : _a2.handle;
-        const suggestedTitle = (_b = payload == null ? void 0 : payload.data) == null ? void 0 : _b.title;
+        const suggestedTitle = (_b2 = payload == null ? void 0 : payload.data) == null ? void 0 : _b2.title;
         if (!suggestedHandle) {
           throw new Error("AI did not return a collection suggestion.");
         }
@@ -38444,6 +38859,7 @@ function CustomizeEditor({ onDiscard }) {
     formData.append("body", JSON.stringify(body));
     pendingWeightHashRef.current = isWeightCombo(config2) ? normalizeWeightPricing(config2.weight_pricing).value.hash : null;
     lastSaveActionRef.current = "save";
+    submittedFormRef.current = { config: config2, title: saveTitle };
     embedFetcher.load("/api/theme-embed-status");
     saveFetcher.submit(formData, {
       method: "POST",
@@ -38472,6 +38888,7 @@ function CustomizeEditor({ onDiscard }) {
     formData.append("body", JSON.stringify(body));
     pendingWeightHashRef.current = savedWeightHash;
     lastSaveActionRef.current = "toggle";
+    submittedFormRef.current = { config: config2, title: saveTitle };
     saveFetcher.submit(formData, {
       method: "POST",
       action: "/api/bundle-templates"
@@ -38673,7 +39090,7 @@ function CustomizeEditor({ onDiscard }) {
           /* @__PURE__ */ jsxRuntimeExports.jsx(BrixBar, { size: "md", floating: true }),
           /* @__PURE__ */ jsxRuntimeExports.jsx(ComboSetupTour, { page: "picker", shop }),
           /* @__PURE__ */ jsxRuntimeExports.jsx("style", { children: `
-.template-picker-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:24px;margin-bottom:120px;align-items:stretch}
+.template-picker-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:20px;margin-top:24px;margin-bottom:var(--brix-bar-clearance,160px);align-items:stretch}
 .tpl-pick-designs{display:flex;flex-wrap:wrap;gap:6px}
 .tpl-pick-design{background:#f1f5f9;border:1px solid #e2e8f0;color:#334155;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:600}
 .tpl-pick-pro{flex-shrink:0;background:linear-gradient(135deg,#1a9de0 0%,#2ecc71 100%);color:#fff;border-radius:999px;padding:2px 10px;font-size:11px;font-weight:700;letter-spacing:.3px;white-space:nowrap}
@@ -38699,8 +39116,9 @@ function CustomizeEditor({ onDiscard }) {
             /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "headingLg", as: "h2", children: "Choose a Template to Get Started" }),
             /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { marginTop: 8 }, children: /* @__PURE__ */ jsxRuntimeExports.jsx(Text, { variant: "bodyMd", tone: "subdued", children: "Three box templates with the same design options: pick how the box is priced (by quantity, weight or value), then choose the card layout and progress style inside." }) })
           ] }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "template-picker-grid", children: TEMPLATE_CATALOGUE.map((tpl) => {
-            var _a2, _b, _c;
+          draftBanner,
+          /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "template-picker-grid", "data-tour": "combo-templates", children: TEMPLATE_CATALOGUE.map((tpl) => {
+            var _a2, _b2, _c2;
             return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "tpl-pick-card", children: [
               /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "tpl-pick-media", children: [
                 /* @__PURE__ */ jsxRuntimeExports.jsx(
@@ -38738,7 +39156,7 @@ function CustomizeEditor({ onDiscard }) {
                   /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "tpl-pick-how-label", children: "How it works" }),
                   /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "tpl-pick-how-text", children: tpl.howItWorks })
                 ] }),
-                ((_b = tpl.features) == null ? void 0 : _b.length) > 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("ul", { className: "tpl-pick-features", children: tpl.features.map((feature, i) => /* @__PURE__ */ jsxRuntimeExports.jsxs("li", { className: "tpl-pick-feature", children: [
+                ((_b2 = tpl.features) == null ? void 0 : _b2.length) > 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("ul", { className: "tpl-pick-features", children: tpl.features.map((feature, i) => /* @__PURE__ */ jsxRuntimeExports.jsxs("li", { className: "tpl-pick-feature", children: [
                   /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "tpl-pick-check", children: /* @__PURE__ */ jsxRuntimeExports.jsx(IconCheck, {}) }),
                   /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: feature })
                 ] }, i)) }),
@@ -38746,7 +39164,7 @@ function CustomizeEditor({ onDiscard }) {
                   "Best for: ",
                   /* @__PURE__ */ jsxRuntimeExports.jsx("b", { children: tpl.bestFor })
                 ] }),
-                /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { marginTop: 6 }, children: tpl.featureKey && !canPublishFeature2(tpl.featureKey) ? /* @__PURE__ */ jsxRuntimeExports.jsx(Button, { fullWidth: true, onClick: () => navigate("/app/subscribe"), children: `Upgrade to ${((_c = PLANS[getMinPlanForFeature(tpl.featureKey)]) == null ? void 0 : _c.label) || "Pro"} to use this template` }) : /* @__PURE__ */ jsxRuntimeExports.jsx(Button, { variant: "primary", fullWidth: true, onClick: () => handlePickLayout(tpl.blockName), children: "Use This Template" }) })
+                /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { marginTop: 6 }, children: tpl.featureKey && !canPublishFeature2(tpl.featureKey) ? /* @__PURE__ */ jsxRuntimeExports.jsx(Button, { fullWidth: true, onClick: () => navigate("/app/subscribe"), children: `Upgrade to ${((_c2 = PLANS[getMinPlanForFeature(tpl.featureKey)]) == null ? void 0 : _c2.label) || "Pro"} to use this template` }) : /* @__PURE__ */ jsxRuntimeExports.jsx("div", { "data-tour": "combo-template-pick", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Button, { variant: "primary", fullWidth: true, onClick: () => handlePickLayout(tpl.blockName), children: "Use This Template" }) }) })
               ] })
             ] }, tpl.id);
           }) })
@@ -38755,19 +39173,20 @@ function CustomizeEditor({ onDiscard }) {
     );
   }
   const handleSaveClick = () => {
+    var _a2, _b2;
     if (isWeightCombo(config2)) {
       const { errors: weightErrors } = normalizeWeightPricing(config2.weight_pricing);
       if (weightErrors.length) {
-        setActiveCategory("advanced");
+        setActiveCategory("layout");
         setExpandedSections((prev) => ({ ...prev, discount: true }));
         shopify2.toast.show(weightErrors[0].message, { isError: true });
         return;
       }
     }
-    if (usesQuickShop(config2.layout) && !Array.from({ length: Number(config2.tab_count || 1) }, (_, i) => config2[`col_${i + 1}`]).some(Boolean)) {
+    if (usesQuickShop(config2.layout) && !Array.from({ length: Number(config2.tab_count || 1) }, (_, i) => config2[`col_${i + 1}`]).some(Boolean) && !(((_b2 = (_a2 = config2.weight_pricing) == null ? void 0 : _a2.qualify) == null ? void 0 : _b2.extra_product_ids) || []).length) {
       setActiveCategory("layout");
       setExpandedSections((prev) => ({ ...prev, general: true }));
-      shopify2.toast.show("Choose at least one collection for the box", { isError: true });
+      shopify2.toast.show("Choose at least one collection or product for the box", { isError: true });
       return;
     }
     if (config2.layout === "layout1") {
@@ -38828,7 +39247,7 @@ function CustomizeEditor({ onDiscard }) {
     }
     setSaveModalOpen(true);
   };
-  return /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { background: "#F4F6FA", minHeight: "100vh", fontFamily: "system-ui, -apple-system, sans-serif", paddingBottom: "120px" }, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(
+  return /* @__PURE__ */ jsxRuntimeExports.jsx("div", { style: { background: "#F4F6FA", minHeight: "100vh", fontFamily: "system-ui, -apple-system, sans-serif", paddingBottom: "var(--brix-bar-clearance, 160px)" }, children: /* @__PURE__ */ jsxRuntimeExports.jsxs(
     Page,
     {
       fullWidth: true,
@@ -38889,10 +39308,12 @@ function CustomizeEditor({ onDiscard }) {
       ] }),
       children: [
         /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "customize-top-gap" }),
+        draftBanner,
         /* @__PURE__ */ jsxRuntimeExports.jsx(
           BuilderActionBar,
           {
             saveStatus,
+            draftNote: draft.dirty && draft.lastAutosave ? "Draft kept in this browser" : "",
             isActive,
             canUndo,
             canRedo,
@@ -38957,6 +39378,7 @@ function CustomizeEditor({ onDiscard }) {
         ),
         /* @__PURE__ */ jsxRuntimeExports.jsx(AppSaveBar, { id: "combo-builder-save-bar", open: saveStatus === "unsaved" && !saveModalOpen, onSave: handleSaveClick, onDiscard: () => {
           setSaveStatus("saved");
+          draft.dropChanges();
           onDiscard();
         } }),
         /* @__PURE__ */ jsxRuntimeExports.jsx(
@@ -39232,6 +39654,7 @@ function CustomizeEditor({ onDiscard }) {
               expandedSections,
               toggleSection,
               collections,
+              pageProducts: allStepProducts,
               updateConfig,
               getStyleKey,
               stepErrors,

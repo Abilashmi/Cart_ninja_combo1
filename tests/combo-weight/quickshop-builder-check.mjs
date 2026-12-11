@@ -41,17 +41,20 @@ const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`); };
 const browser = await chromium.launch();
 
-async function open({ plan = 'pro', quickShop = QUANTITY, layout = 'layout7', fresh = false, shiprocket = false, viewport = { width: 1500, height: 1000 } } = {}) {
+// tourStep: start the Build a Combo setup tour on that step (index); css: extra page CSS.
+async function open({ plan = 'pro', quickShop = QUANTITY, layout = 'layout7', fresh = false, shiprocket = false, viewport = { width: 1500, height: 1000 }, tourStep = null, css = null } = {}) {
   const page = await browser.newPage({ viewport });
   page.on('pageerror', (e) => check('no page errors', false, e.message));
-  await page.addInitScript(({ plan: pl, quickShop: q, layout: l, fresh: f, shiprocket: sr }) => {
+  await page.addInitScript(({ plan: pl, quickShop: q, layout: l, fresh: f, shiprocket: sr, tourStep: ts, css: c }) => {
     window.__SHIPROCKET = sr;
     window.__QUICK_SHOP_LAYOUT = l;
     window.shopify = { toast: { show: (message, opts) => { (window.__toasts = window.__toasts || []).push({ message, ...(opts || {}) }); } } };
     window.__PLAN = pl;
     if (q) window.__QUICK_SHOP = q;
     if (f) window.__NEW = true;
-  }, { plan, quickShop, layout, fresh, shiprocket });
+    if (ts !== null) localStorage.setItem('cn_combo_tour_v1:demo.myshopify.com', JSON.stringify({ status: 'active', step: ts }));
+    if (c) document.addEventListener('DOMContentLoaded', () => { const s = document.createElement('style'); s.textContent = c; document.head.appendChild(s); });
+  }, { plan, quickShop, layout, fresh, shiprocket, tourStep, css });
   await page.route('**/api/combo-ai-suggestions', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{"success":true,"data":{"enabled":false}}' }));
   await page.goto(`${base}/app/bundles/customize`);
   await page.waitForSelector(fresh ? '.tpl-pick-card' : '.bxq-card', { timeout: 20000 });
@@ -137,9 +140,14 @@ const plus = (page, n) => page.click(`.bxq-card[data-product-id="${P(n)}"] [data
   await page.getByLabel('Max of each product').fill('');
   check('max per product: emptied = no limit, + is back', !(await page.$eval('.bxq-cta--stepper [data-combo-action="qty-inc"]', (b) => b.disabled)));
 
-  // Advanced: the Quantity Box is always priced by items
+  // The tiers (Offer) are on the Layout tab, right under Box Collections; Advanced has no Offer,
+  // count Progress Bar or AI sections for a box template.
   await tab(page, 'Advanced');
-  check('no count Progress Bar / AI sections for a box template', !(await sidebar(page)).includes('AI Settings') && !(await sidebar(page)).includes('Progress Bar'));
+  check('no count Progress Bar / AI / Offer sections on Advanced for a box template', !(await sidebar(page)).includes('AI Settings') && !(await sidebar(page)).includes('Progress Bar') && (await page.$$('.cst-section-header:has-text("Offer")')).length === 0);
+  await tab(page, 'Layout');
+  const layoutCards = await page.$$eval('.cst-section-header .cst-section-title', (els) => els.map((e) => e.textContent));
+  check('Layout: Offer (the tiers) comes right after Box Collections', layoutCards[0] === 'Box Collections' && layoutCards[1] === 'Offer', JSON.stringify(layoutCards));
+  // The Quantity Box is always priced by items
   await section(page, 'Offer');
   let offer = await sidebar(page);
   check('Quantity Box: priced by items, no measure picker', offer.includes('The Quantity Box is priced by the number of items') && !(await page.$('input[type="radio"][value="value"]')));
@@ -196,7 +204,7 @@ const plus = (page, n) => page.click(`.bxq-card[data-product-id="${P(n)}"] [data
   const page = await open({ layout: 'layout6' });
   check('told it is a Value Box now', (await page.evaluate(() => (window.__toasts || []).map((t) => t.message))).some((m) => m.includes('now a Value Box')));
   check('preview shows the value tiers', ((t) => t.includes('$100 OFF') && t.includes('15% OFF'))(await text(page, '.bxq-top')), await text(page, '.bxq-top'));
-  await tab(page, 'Advanced');
+  await tab(page, 'Layout');
   await section(page, 'Offer');
   check('Offer: priced by box value, no measure picker', (await sidebar(page)).includes('The Value Box is priced by how much the box costs') && !(await page.$('input[type="radio"][value="quantity"]')));
   await page.click('button:has-text("Save Template")');
@@ -339,7 +347,7 @@ const plus = (page, n) => page.click(`.bxq-card[data-product-id="${P(n)}"] [data
 {
   const WEIGHT = { measure: 'weight', unit: 'kg', max_grams: null, tiers: [{ id: 't1', min_grams: 1000, type: 'unit_price', value: 999, label: '' }], messages: { unlocked: 'You unlocked {{tier}}' } };
   const page = await open({ quickShop: WEIGHT, layout: 'layout5' });
-  await tab(page, 'Advanced');
+  await tab(page, 'Layout');
   await section(page, 'Offer');
   const typeSel = page.getByLabel('Shopper gets').first();
   const opts = await typeSel.locator('option').allTextContents();
@@ -381,6 +389,169 @@ const plus = (page, n) => page.click(`.bxq-card[data-product-id="${P(n)}"] [data
   await page.getByLabel('Remove collection 1').click();
   check('remove: the other collection stays', (await page.getByLabel('Collection 1', { exact: true }).inputValue()) === 'face-wash' && (await page.$$('.bxq-card')).length === 2, await page.getByLabel('Collection 1', { exact: true }).inputValue());
   await page.close();
+}
+
+// Build a Combo setup tour: Shopify draws its "Work with Sidekick" bar over the bottom 64px of the
+// app frame, so no tour card may come into the bottom 80px (--brix-sidekick-space). Step 4 with a
+// short preview (no room above or below it) used to be pushed to 16px from the bottom; step 7
+// (app embed) is a tall centred card.
+{
+  const SHORT_PREVIEW = '[data-tour="combo-preview"]{height:330px!important;overflow:hidden!important}';
+  const cardClear = async (page) => {
+    await page.getByTestId('tour-card').waitFor({ timeout: 10000 });
+    await page.waitForTimeout(900); // the smooth scroll to the target settles
+    return page.evaluate(() => { const r = document.querySelector('[data-testid="tour-card"]').getBoundingClientRect(); return { ok: r.top >= 0 && r.bottom <= innerHeight - 80 + 0.5, top: Math.round(r.top), bottom: Math.round(r.bottom), vh: innerHeight }; });
+  };
+  for (const [step, name, css] of [[3, 'step 4 (preview)', null], [3, 'step 4 with a short preview', SHORT_PREVIEW], [6, 'step 7 (app embed)', null]]) {
+    for (const viewport of [{ width: 1110, height: 600 }, { width: 1280, height: 650 }]) {
+      const page = await open({ tourStep: step, css, viewport });
+      const clear = await cardClear(page);
+      check(`setup tour ${name} at ${viewport.width}x${viewport.height}: the card stays above Shopify's Sidekick bar`, clear.ok, JSON.stringify(clear));
+      if (css && viewport.height === 650) await page.screenshot({ path: path.join(SHOTS, 'builder-tour-step4-sidekick.png') });
+      await page.close();
+    }
+  }
+  // Step 5 ("Set your offer") switches to the Layout tab, opens Offer (the tiers) and rings it.
+  {
+    const page = await open({ tourStep: 4, viewport: { width: 1440, height: 900 } });
+    await page.getByTestId('tour-card').waitFor({ timeout: 10000 });
+    await page.waitForTimeout(900);
+    const state = await page.evaluate(() => {
+      const ring = document.querySelector('[data-testid="tour-spotlight"]')?.getBoundingClientRect();
+      const offer = document.querySelector('[data-tour="combo-discount"]')?.getBoundingClientRect();
+      return {
+        tab: document.querySelector('.cst-sidebar-tab.active')?.textContent?.trim(),
+        offerOpen: (document.querySelector('[data-tour="combo-discount"]')?.textContent || '').includes('Shopper gets'),
+        ringed: Boolean(ring && offer && Math.abs(ring.left - (offer.left - 4)) < 2 && Math.abs(ring.top - (offer.top - 4)) < 2),
+      };
+    });
+    check('setup tour step 5: Layout tab, Offer (the tiers) open and ringed', state.tab === 'Layout' && state.offerOpen && state.ringed, JSON.stringify(state));
+    await page.screenshot({ path: path.join(SHOTS, 'builder-tour-step5-offer-layout.png') });
+    await page.close();
+  }
+}
+
+// ── Browser drafts (like the Pack builder): unsaved work is kept when the merchant leaves ──
+{
+  const KEY = 'brix-combo-draft:demo.myshopify.com';
+  const ctx = await browser.newContext({ viewport: { width: 1500, height: 1000 } });
+  const setup = async (pg, { fresh = false, saveBar = false } = {}) => {
+    pg.on('pageerror', (e) => check('no page errors', false, e.message));
+    await pg.addInitScript(({ f, sb, q }) => {
+      window.__QUICK_SHOP_LAYOUT = 'layout7';
+      window.__PLAN = 'pro';
+      if (!f) window.__QUICK_SHOP = q;
+      if (f) window.__NEW = true;
+      window.shopify = { toast: { show: (message) => { (window.__toasts = window.__toasts || []).push({ message }); } }, ...(sb ? { saveBar: { show() {}, hide() {} } } : {}) };
+      if (sb && !customElements.get('ui-save-bar')) customElements.define('ui-save-bar', class extends HTMLElement { show() { this.setAttribute('data-shown', ''); } hide() { this.removeAttribute('data-shown'); } });
+    }, { f: fresh, sb: saveBar, q: QUANTITY });
+    await pg.route('**/api/combo-ai-suggestions', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{"success":true,"data":{"enabled":false}}' }));
+  };
+  const stored = (pg, id) => pg.evaluate((k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }, `${KEY}:${id}`);
+  const loaderText = async (pg) => {
+    const field = pg.getByLabel('Text under the loader');
+    if (await field.isVisible().catch(() => false)) return field;
+    await tab(pg, 'Style');
+    if (!(await field.isVisible().catch(() => false))) await section(pg, 'Page loader');
+    await field.waitFor({ timeout: 5000 });
+    return field;
+  };
+
+  // A saved combo: an edit is kept in the browser, also when leaving at once.
+  const page = await ctx.newPage();
+  await setup(page);
+  await page.goto(`${base}/app/bundles/customize`);
+  await page.waitForSelector('.bxq-card', { timeout: 20000 });
+  await page.waitForTimeout(900);
+  check('draft: opening a saved combo makes no draft', (await stored(page, 9)) === null);
+  await (await loaderText(page)).fill('Packing your box…');
+  await page.waitForTimeout(900);
+  const kept = await stored(page, 9);
+  check('draft: an edit is autosaved in the browser', kept?.form?.config?.loader_text === 'Packing your box…' && kept.form.title === 'Skincare Kit', JSON.stringify(kept?.form?.config?.loader_text));
+  check('draft: the action bar says the draft is kept', (await text(page, '[data-testid="combo-draft-note"]')) === 'Draft kept in this browser');
+  await (await loaderText(page)).fill('Almost there');
+  await page.click('.Polaris-Page-Header button[aria-label="Template Modules"], .Polaris-Page-Header a[aria-label="Template Modules"]').catch(() => page.goto(`${base}/app/bundles/templates`));
+  await page.waitForSelector('#templates-list', { timeout: 10000 }).catch(() => {});
+  check('draft: leaving right after an edit still keeps it', (await stored(page, 9))?.form?.config?.loader_text === 'Almost there', JSON.stringify((await stored(page, 9))?.form?.config?.loader_text));
+
+  // Back to the combo: the draft is offered, not applied; Restore brings it back.
+  await page.goto(`${base}/app/bundles/customize`);
+  await page.waitForSelector('.bxq-card', { timeout: 20000 });
+  await page.getByText('Unsaved changes found').waitFor({ timeout: 5000 }).catch(() => {});
+  check('draft: offered on return ("Unsaved changes found")', (await page.getByText('Unsaved changes found').count()) === 1);
+  check('draft: not applied until Restore', (await (await loaderText(page)).inputValue()) !== 'Almost there');
+  await page.screenshot({ path: path.join(SHOTS, 'builder-draft-offered.png') });
+  await page.getByRole('button', { name: 'Restore draft' }).click();
+  await page.waitForTimeout(400);
+  check('draft: Restore brings the edit back', (await (await loaderText(page)).inputValue()) === 'Almost there');
+  check('draft: restored work counts as unsaved', (await text(page, '.bac-ab-status')).includes('Unsaved changes'), await text(page, '.bac-ab-status'));
+  await page.waitForTimeout(900);
+  check('draft: still kept after Restore (until saved)', (await stored(page, 9))?.form?.config?.loader_text === 'Almost there');
+  // Saving clears it.
+  await page.click('button:has-text("Save Template")');
+  await page.waitForSelector('text=Template Title');
+  await page.click('.Polaris-Modal-Dialog button:has-text("Save")');
+  await page.waitForTimeout(1200);
+  const savedCfg = JSON.parse((await page.evaluate(() => window.__SAVED?.[0]?.customization_data)) || '{}');
+  check('draft: the restored edit is what gets saved', savedCfg.loader_text === 'Almost there', String(savedCfg.loader_text));
+  check('draft: saving removes it', (await stored(page, 9)) === null);
+
+  // Discard draft on the banner removes it.
+  await page.goto(`${base}/app/bundles/customize`);
+  await page.waitForSelector('.bxq-card', { timeout: 20000 });
+  await (await loaderText(page)).fill('Throw me away');
+  await page.waitForTimeout(900);
+  await page.goto(`${base}/app/bundles/customize`);
+  await page.waitForSelector('.bxq-card', { timeout: 20000 });
+  await page.getByRole('button', { name: 'Discard draft' }).click();
+  await page.waitForTimeout(300);
+  check('draft: Discard draft removes it and the banner', (await stored(page, 9)) === null && (await page.getByText('Unsaved changes found').count()) === 0);
+  await page.close();
+
+  // The save bar's Discard throws the edit away, draft included.
+  const sb = await ctx.newPage();
+  await setup(sb, { saveBar: true });
+  await sb.goto(`${base}/app/bundles/customize`);
+  await sb.waitForSelector('.bxq-card', { timeout: 20000 });
+  await (await loaderText(sb)).fill('Not wanted');
+  await sb.waitForTimeout(900);
+  await sb.locator('ui-save-bar button', { hasText: 'Discard' }).click();
+  await sb.waitForTimeout(1200);
+  check('draft: the save bar\'s Discard removes it too', (await stored(sb, 9)) === null, JSON.stringify(await stored(sb, 9)));
+  await sb.close();
+
+  // A new combo: picking a template alone is no draft; an edit is, and it's offered on the picker.
+  const pick = await ctx.newPage();
+  await setup(pick, { fresh: true });
+  await pick.goto(`${base}/app/bundles/customize`);
+  await pick.waitForSelector('.tpl-pick-card', { timeout: 20000 });
+  await pick.locator('.tpl-pick-card').filter({ has: pick.locator('h3', { hasText: /^Weight Box$/ }) }).locator('button:has-text("Use This Template")').click();
+  await pick.waitForSelector('.bxq', { timeout: 15000 });
+  await pick.waitForTimeout(1200);
+  check('draft: picking a template alone makes no draft', (await stored(pick, 'new')) === null, JSON.stringify(await stored(pick, 'new'))?.slice(0, 200));
+  await (await loaderText(pick)).fill('Weighing your box…');
+  await pick.waitForTimeout(900);
+  check('draft: a new combo\'s edit is kept', (await stored(pick, 'new'))?.form?.config?.layout === 'layout5' && (await stored(pick, 'new'))?.form?.config?.loader_text === 'Weighing your box…');
+  await pick.goto(`${base}/app/bundles/customize`);
+  await pick.waitForSelector('.tpl-pick-card', { timeout: 20000 });
+  await pick.getByText('Unsaved combo found').waitFor({ timeout: 5000 }).catch(() => {});
+  const bannerText = await pick.locator('.Polaris-Banner').first().textContent().catch(() => '');
+  check('draft: the picker offers it, naming the template', /Unsaved combo found/.test(bannerText) && bannerText.includes('Weight Box'), bannerText);
+  await pick.screenshot({ path: path.join(SHOTS, 'builder-draft-picker.png') });
+  await pick.getByRole('button', { name: 'Restore draft' }).click();
+  await pick.waitForSelector('.bxq', { timeout: 15000 });
+  await pick.waitForTimeout(400);
+  check('draft: Restore opens the Weight Box with the edit', (await (await loaderText(pick)).inputValue()) === 'Weighing your box…' && (await pick.evaluate(() => location.search)).includes('combo_weight_box'), await pick.evaluate(() => location.search));
+  await pick.waitForTimeout(900);
+  check('draft: the restored new combo stays a draft', (await stored(pick, 'new'))?.form?.config?.loader_text === 'Weighing your box…');
+  check('draft: the saved combo\'s draft is separate', (await stored(pick, 9)) === null);
+  // The dashboard's "Continue editing" link (?layout=<card>&draft=restore): restored at once, no banner.
+  await pick.goto(`${base}/app/bundles/customize?layout=combo_weight_box&draft=restore`);
+  await pick.waitForSelector('.bxq', { timeout: 15000 });
+  await pick.waitForFunction(() => (window.__toasts || []).some((t) => /Draft restored/.test(t.message)), null, { timeout: 5000 }).catch(() => {});
+  check('draft: the dashboard link restores a new combo at once', (await (await loaderText(pick)).inputValue()) === 'Weighing your box…' && (await pick.getByText('Unsaved combo found').count()) === 0, await (await loaderText(pick)).inputValue());
+  await pick.close();
+  await ctx.close();
 }
 
 await browser.close();

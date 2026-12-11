@@ -118,6 +118,7 @@ async function syncProgressBarToLegacyRecord(shop) {
         iconType: t.icon_type || 'preset',
         iconPreset: t.icon_preset || 'gift',
         iconCustomSvg: t.icon_custom_svg || '',
+        iconImage: t.icon_image || '',
         products,
         rewardProducts: products,
         // 'free' = the storefront may only keep this reward while it is really
@@ -128,6 +129,9 @@ async function syncProgressBarToLegacyRecord(shop) {
   };
 
   const existing = (await fetchCartDrawerRecord(shop)) || {};
+  // Bar settings only the blob holds (no columns) stay as the merchant set them.
+  const oldBlob = parseJsonSafe(existing.progress_data, {}) || {};
+  for (const key of PROGRESS_BLOB_ONLY_KEYS) if (oldBlob[key] !== undefined) progressData[key] = oldBlob[key];
   const record = {
     ...existing,
     progress_status: settings.is_enabled ? 1 : 0,
@@ -135,6 +139,7 @@ async function syncProgressBarToLegacyRecord(shop) {
   };
   await persistCartDrawerRecord(shop, record);
 }
+const PROGRESS_BLOB_ONLY_KEYS = ['hideMilestoneAmount', 'sticky', 'labelOneLine', 'spacing', 'firstAtStart'];
 
 // The storefront (cart_drawer_inline.js's parseCountdownData) reads the
 // countdown bar from the legacy cart_drawer.countdown_status/countdown_data

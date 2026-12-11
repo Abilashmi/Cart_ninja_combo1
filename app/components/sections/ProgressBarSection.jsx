@@ -7,6 +7,8 @@ import { ColorField } from './ColorField';
 import { CustomizableLockedSection, ProBadge } from '../plan/PlanGate';
 import { useCurrency } from '../CurrencyContext';
 import { TIER_ICON_MAP } from '../CartPreview';
+import { milestoneIconLink, MILESTONE_ICON_LINK_MAX } from '../../utils/progress-layout.shared.js';
+import { milestonesForMode, milestoneValues } from '../../utils/progress-mode.shared.js';
 
 
 const PRODUCT_PICKER_STORAGE_KEY = 'cached_products';
@@ -218,7 +220,7 @@ export function ProgressBarSection() {
       .then((data) => { if (data?.success && Array.isArray(data.products)) addCatalogProducts(data.products); })
       .catch(() => {});
   }, [missingKey, addCatalogProducts]);
-  const { symbol: currencySymbol } = useCurrency();
+  const { symbol: currencySymbol, formatMoney } = useCurrency();
   const { progressBar } = body;
   const [activeTierIndex, setActiveTierIndex] = useState(0);
   const [pickerTierIndex, setPickerTierIndex] = useState(null);
@@ -226,6 +228,23 @@ export function ProgressBarSection() {
   const updateTier = (index, updates) => {
     const newTiers = progressBar.tiers.map((t, i) => i === index ? { ...t, ...updates } : t);
     updateProgressBar({ tiers: newTiers });
+  };
+
+  // Switching between amount and item count gives the milestones values that
+  // fit the new mode (₹799 used to become 799 items); switching back puts the
+  // earlier values back (this visit).
+  const modeValues = useRef({});
+  const [modeNote, setModeNote] = useState('');
+  const changeMode = (next) => {
+    const prev = progressBar.mode === 'count' ? 'count' : 'amount';
+    if (next === prev) return;
+    modeValues.current[prev] = milestoneValues(progressBar.tiers);
+    const tiers = milestonesForMode(progressBar.tiers, next, modeValues.current[next]);
+    updateProgressBar({ mode: next, tiers });
+    const shown = tiers.map((t) => Number(t.minimumSpend)).filter((v) => v > 0).sort((a, b) => a - b)
+      .map((v) => (next === 'count' ? String(v) : formatMoney(v)));
+    const list = shown.length > 1 ? `${shown.slice(0, -1).join(', ')} and ${shown[shown.length - 1]}` : shown[0];
+    setModeNote(list ? `Milestones are now ${list}${next === 'count' ? (shown.length === 1 && shown[0] === '1' ? ' item' : ' items') : ''}. Change them in each tier above.` : '');
   };
 
   const addTier = () => {
@@ -312,7 +331,12 @@ export function ProgressBarSection() {
                 <InlineStack align="space-between" blockAlign="center" gap="200">
                   <Text as="h3" variant="headingSm">Milestone {activeTierIndex + 1}</Text>
                   <InlineStack gap="200" blockAlign="center">
-                    <MilestoneIconPicker value={activeTier.icon} onChange={(v) => updateTier(activeTierIndex, { icon: v })} />
+                    <MilestoneIconPicker
+                      value={activeTier.icon}
+                      image={activeTier.iconImage || ''}
+                      onChange={(v) => updateTier(activeTierIndex, { icon: v, iconImage: '' })}
+                      onImageChange={(v) => updateTier(activeTierIndex, { iconImage: v })}
+                    />
                     {progressBar.tiers.length > 1 && (
                       <Button variant="plain" tone="critical" size="slim" onClick={() => removeTier(activeTierIndex)}>Remove</Button>
                     )}
@@ -438,7 +462,8 @@ export function ProgressBarSection() {
               { label: 'By item count', value: 'count' },
             ]}
             value={progressBar.mode}
-            onChange={(v) => updateProgressBar({ mode: v })}
+            onChange={changeMode}
+            helpText={modeNote || (progressBar.mode === 'count' ? 'Each milestone is a number of items in the cart.' : 'Each milestone is an amount the cart reaches.')}
           />
           <Select
             label="Position"
@@ -459,6 +484,36 @@ export function ProgressBarSection() {
             enabled={progressBar.hideMilestoneAmount}
             onToggle={(v) => updateProgressBar({ hideMilestoneAmount: v })}
           />
+          <BlockStack gap="100">
+            <FeatureToggle
+              label="Keep milestone text on one line"
+              enabled={progressBar.labelOneLine === true}
+              onToggle={(v) => updateProgressBar({ labelOneLine: v })}
+            />
+            <Text as="p" variant="bodySm" tone="subdued">
+              Each milestone&apos;s text stays on a single line instead of wrapping. Texts that would run into each other are moved apart; choose Equal spacing below for more room.
+            </Text>
+          </BlockStack>
+          <Select
+            label="Milestone spacing"
+            options={[
+              { label: 'By amount', value: 'amount' },
+              { label: 'Equal spacing', value: 'even' },
+            ]}
+            value={progressBar.spacing === 'even' ? 'even' : 'amount'}
+            onChange={(v) => updateProgressBar({ spacing: v })}
+            helpText="By amount: each milestone sits where its amount falls on the bar. Equal spacing: milestones are spread evenly, with the same room for every text."
+          />
+          <BlockStack gap="100">
+            <FeatureToggle
+              label="Place the first milestone at the start of the bar"
+              enabled={progressBar.firstAtStart === true}
+              onToggle={(v) => updateProgressBar({ firstAtStart: v })}
+            />
+            <Text as="p" variant="bodySm" tone="subdued">
+              The bar begins at your first milestone instead of at zero, and fills from there once the cart reaches it. Needs 2 or more milestones.
+            </Text>
+          </BlockStack>
           <BlockStack gap="100">
             <FeatureToggle
               label="Keep visible while scrolling"
@@ -491,45 +546,76 @@ export function ProgressBarSection() {
 }
 
 const MILESTONE_ICONS = [
-  ['gift', 'Gift'], ['shipping', 'Shipping'], ['star', 'Star'],
-  ['trophy', 'Trophy'], ['diamond', 'Diamond'], ['rupee', 'Rupee'],
+  ['gift', 'Gift'], ['shipping', 'Shipping'], ['star', 'Star'], ['trophy', 'Trophy'],
+  ['diamond', 'Diamond'], ['rupee', 'Rupee'], ['percent', 'Percent'],
 ];
+// The app's own SVG components; the rest are Polaris icons.
+const OWN_SVG_ICONS = new Set(['diamond', 'rupee', 'percent']);
 
 function renderMilestoneIcon(name) {
   const C = TIER_ICON_MAP[name] || TIER_ICON_MAP.gift;
-  // Diamond and rupee are the app's own SVG components; the rest are Polaris icons.
-  return name === 'diamond' || name === 'rupee' ? <C width="20" height="20" /> : <Icon source={C} />;
+  return OWN_SVG_ICONS.has(name) ? <C width="20" height="20" /> : <Icon source={C} />;
 }
 
-function MilestoneIconPicker({ value, onChange }) {
+// A built-in icon, or the merchant's own picture from an https link (it
+// replaces the icon; picking a built-in icon clears it).
+function MilestoneIconPicker({ value, image, onChange, onImageChange }) {
   const [open, setOpen] = useState(false);
+  const [broken, setBroken] = useState(false);
+  const link = milestoneIconLink(image);
+  useEffect(() => { setBroken(false); }, [link]);
+  const typed = (image || '').trim();
+  const error = typed && !link
+    ? 'Use a picture link that starts with https:// (no spaces or quotes).'
+    : (broken ? "We couldn't load a picture from this link. Check that it opens an image." : undefined);
+  const selected = (key) => !link && value === key;
   return (
     <Popover
       active={open}
       onClose={() => setOpen(false)}
       activator={
         <Button onClick={() => setOpen((o) => !o)} disclosure accessibilityLabel="Change milestone icon">
-          <span style={{ display: 'inline-flex', width: 20, height: 20 }}>{renderMilestoneIcon(value)}</span>
+          <span style={{ display: 'inline-flex', width: 20, height: 20, alignItems: 'center', justifyContent: 'center' }}>
+            {link
+              ? <img src={link} alt="" style={{ width: 20, height: 20, objectFit: 'contain' }} onError={() => setBroken(true)} onLoad={() => setBroken(false)} />
+              : renderMilestoneIcon(value)}
+          </span>
         </Button>
       }
     >
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 44px)', gap: 8, padding: 12 }}>
-        {MILESTONE_ICONS.map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            title={label}
-            aria-label={label}
-            onClick={() => { onChange(key); setOpen(false); }}
-            style={{
-              width: 44, height: 44, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer',
-              borderRadius: 8, background: value === key ? '#f1f1f1' : '#fff',
-              border: value === key ? '2px solid #303030' : '1px solid #c9cccf',
-            }}
-          >
-            <span style={{ display: 'inline-flex', width: 20, height: 20 }}>{renderMilestoneIcon(key)}</span>
-          </button>
-        ))}
+      <div style={{ padding: 12, width: 248, boxSizing: 'border-box' }}>
+        <BlockStack gap="300">
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 44px)', gap: 8 }}>
+            {MILESTONE_ICONS.map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                title={label}
+                aria-label={label}
+                aria-pressed={selected(key)}
+                onClick={() => { onChange(key); setOpen(false); }}
+                style={{
+                  width: 44, height: 44, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer',
+                  borderRadius: 8, background: selected(key) ? '#f1f1f1' : '#fff',
+                  border: selected(key) ? '2px solid #303030' : '1px solid #c9cccf',
+                }}
+              >
+                <span style={{ display: 'inline-flex', width: 20, height: 20 }}>{renderMilestoneIcon(key)}</span>
+              </button>
+            ))}
+          </div>
+          <TextField
+            label="Or use your own icon (picture link)"
+            value={image || ''}
+            onChange={(v) => onImageChange(v.trim().slice(0, MILESTONE_ICON_LINK_MAX))}
+            placeholder="https://cdn.shopify.com/…/icon.png"
+            autoComplete="off"
+            clearButton
+            onClearButtonClick={() => onImageChange('')}
+            error={error}
+            helpText="Shown in the milestone circle instead of the icon. A small square PNG or SVG works best."
+          />
+        </BlockStack>
       </div>
     </Popover>
   );

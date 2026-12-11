@@ -46,7 +46,9 @@ export const VALID_STATUSES = new Set(['draft', 'active', 'inactive', 'configura
 // 'set' = a set pack price ("Buy 2 for ₹999"): the discount is the pack's full price minus
 // that price, never below zero (a pack that already costs less gets nothing).
 export const DISCOUNT_TYPES = ['none', 'percentage', 'fixed', 'set'];
-export const MAX_TIERS = 6;
+// No limit on how many tiers (packs) a Pack has. Packs used to stop at 6; a Pack with more is
+// synced to checkout only while it fits Shopify's config size (packs-shopify.server.js fitPacksConfig).
+export const TIERS_ALWAYS_SYNCED = 6;
 export const MAX_TIER_QUANTITY = 100;
 
 // Line-item property names written by the storefront and read by the
@@ -599,7 +601,6 @@ export function validateTiers(rawTiers, { basePrice = null, currencyCode = null,
   if (!Array.isArray(rawTiers) || rawTiers.length === 0) {
     return { valid: false, errors: [{ index: null, field: 'tiers', message: 'Add at least one Pack tier.' }] };
   }
-  if (rawTiers.length > MAX_TIERS) errors.push({ index: null, field: 'tiers', message: `A Pack can have at most ${MAX_TIERS} tiers.` });
   const seen = new Set();
   let previous = -Infinity;
   rawTiers.forEach((tier, index) => {

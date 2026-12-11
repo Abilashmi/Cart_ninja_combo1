@@ -17,6 +17,7 @@ import { ContentSection } from './ContentSection';
 import { StylingSection } from './StylingSection';
 import { BehaviorSection } from './BehaviorSection';
 import { AdvancedSection } from './AdvancedSection';
+import { OfferSection } from './OfferSection';
 import { usesQuickShop } from '../../utils/combo-weight.shared.js';
 import { ThemePresets } from './ThemePresets';
 import {
@@ -38,7 +39,7 @@ const SETTINGS_INDEX = [
   { label: 'Variant selector', category: 'style', section: 'variants', kw: 'variant dropdown select' },
   { label: 'Buttons (add / checkout)', category: 'style', section: 'buttons', kw: 'button add to cart checkout buy color reset' },
   { label: 'Progress bar', category: 'advanced', section: 'progressBar', kw: 'progress bar discount threshold motivation' },
-  { label: 'Offer: coupon or weight pricing', category: 'advanced', section: 'discount', kw: 'coupon discount offer weight box kg gram tier price pricing quantity value spend items measure' },
+  { label: 'Offer: box tiers or coupon', category: 'layout', section: 'discount', kw: 'coupon discount offer weight box kg gram tier tiers price pricing quantity value spend items measure' },
   { label: 'Quick Shop: filters', category: 'layout', section: 'qsFilters', kw: 'filter chip tag type brand vendor sort stock quick shop' },
   { label: 'Quick Shop: product cards', category: 'layout', section: 'qsCards', kw: 'card columns badge eyebrow compare off quick shop' },
   { label: 'Quick Shop: top progress', category: 'style', section: 'qsProgress', kw: 'progress milestone steps bar sticky icons quick shop' },
@@ -264,6 +265,20 @@ function BuilderSidebarComponent({
               stepFieldAiLoading={stepFieldAiLoading}
               generateStepFieldSuggestion={generateStepFieldSuggestion}
             />
+            {/* The tiers (Offer) sit right under the collections they price. Section key stays
+                "discount": the setup tours, "Find a setting" and save errors open it by that name. */}
+            <div data-tour="combo-discount">
+              <OfferSection
+                config={config}
+                updateConfig={updateConfig}
+                expanded={expandedSections.discount}
+                onToggle={() => toggleSection('discount')}
+                localActiveDiscounts={localActiveDiscounts}
+                onCreateCoupon={onCreateCoupon}
+                weightStatus={weightStatus}
+                savedWeightHash={savedWeightHash}
+              />
+            </div>
             {usesQuickShop(config.layout) && (
               <>
                 {/* One banner image (no slider) above the title. */}
@@ -388,10 +403,6 @@ function BuilderSidebarComponent({
             toggleSection={toggleSection}
             updateConfig={updateConfig}
             ColorPickerField={ColorPickerField}
-            localActiveDiscounts={localActiveDiscounts}
-            onCreateCoupon={onCreateCoupon}
-            weightStatus={weightStatus}
-            savedWeightHash={savedWeightHash}
           />
         )}
       </div>

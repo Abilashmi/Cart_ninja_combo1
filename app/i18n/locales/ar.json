@@ -513,6 +513,7 @@
   "storefront.pay.save_amount": "(وفّر {amount})",
   "storefront.progress.all_unlocked": "تم فتح كل المكافآت!",
   "storefront.progress.away": "يفصلك {amount} عن الحصول على {reward}!",
+  "storefront.progress.items_away": "{count, plural, zero {لا عناصر تفصلك} one {يفصلك عنصر واحد} two {يفصلك عنصران} few {تفصلك # عناصر} many {يفصلك # عنصرًا} other {يفصلك # عنصر}} عن الحصول على {reward}!",
   "storefront.progress.next_reward": "مكافأتك التالية",
   "storefront.progress.reached": "تم",
   "storefront.progress.unlocked": "تهانينا! حصلت على {reward}!",

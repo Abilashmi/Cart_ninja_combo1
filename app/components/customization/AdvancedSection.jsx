@@ -1,7 +1,6 @@
 import { memo } from 'react';
 import { FormLayout, Checkbox, Select, Text, TextField } from '@shopify/polaris';
 import { SectionCard } from './SectionCard';
-import { OfferSection } from './OfferSection';
 import { isWeightCombo, usesQuickShop } from '../../utils/combo-weight.shared.js';
 
 function AdvancedSectionComponent({
@@ -10,10 +9,6 @@ function AdvancedSectionComponent({
   toggleSection,
   updateConfig,
   ColorPickerField,
-  localActiveDiscounts = [],
-  onCreateCoupon,
-  weightStatus,
-  savedWeightHash,
 }) {
   const isWeight = isWeightCombo(config);
   // Quick Shop has its own Top progress / Bottom bar (Style tab) and no AI row.
@@ -59,19 +54,7 @@ function AdvancedSectionComponent({
         </FormLayout>
       </SectionCard>}
 
-      {/* Section key stays "discount": the setup tour and "find a setting" open it by that name. */}
-      <div data-tour="combo-discount">
-        <OfferSection
-          config={config}
-          updateConfig={updateConfig}
-          expanded={expandedSections?.discount}
-          onToggle={() => toggleSection?.('discount')}
-          localActiveDiscounts={localActiveDiscounts}
-          onCreateCoupon={onCreateCoupon}
-          weightStatus={weightStatus}
-          savedWeightHash={savedWeightHash}
-        />
-      </div>
+      {/* Offer (box tiers / coupon) is on the Layout tab, under the collections (BuilderSidebar). */}
 
       {!isQuickShop && <SectionCard title="AI Settings" expanded={expandedSections?.aiSettings} onToggle={() => toggleSection?.('aiSettings')}>
         <FormLayout>

@@ -57,8 +57,9 @@ async function open({ plan = 'pro', weight = WEIGHT, status = LIVE, saveWeight =
   return page;
 }
 
+// The tiers (Offer) are on the Layout tab, under the collections.
 async function openOffer(page) {
-  await page.click('.cst-sidebar-tab:has-text("Advanced")');
+  await page.click('.cst-sidebar-tab:has-text("Layout")');
   await page.click('.cst-section-header:has-text("Offer")');
   await page.waitForSelector('text=/How this combo is priced|is priced by the weight of the box/');
 }
@@ -159,8 +160,8 @@ const toasts = (page) => page.evaluate(() => (window.__toasts || []).map((t) => 
   check('save needs a collection or a picked product for the box', (await toasts(page)).some((t) => t.startsWith('!Choose at least one collection or product for the box')));
   check('Box Collections offers "Or pick specific products"', (await sidebar(page)).includes('Or pick specific products'));
   await page.locator('.cst-sidebar-content').screenshot({ path: path.join(SHOTS, 'builder-box-collections.png') });
-  // The Offer section is still open from above: switch tabs, open it only if closed.
-  await page.click('.cst-sidebar-tab:has-text("Advanced")');
+  // The Offer section (Layout tab) is still open from above: open it only if closed.
+  await page.click('.cst-sidebar-tab:has-text("Layout")');
   if (!(await page.isVisible('text=Only allow checkout once Tier 1 is unlocked'))) await page.click('.cst-section-header:has-text("Offer")');
   await page.waitForSelector('text=Only allow checkout once Tier 1 is unlocked');
   check('Offer: "Only allow checkout once Tier 1 is unlocked", off by default on a box', await page.isChecked('input[type="checkbox"]:near(:text("Only allow checkout once Tier 1 is unlocked"))') === false);

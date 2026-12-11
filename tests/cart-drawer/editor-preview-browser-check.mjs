@@ -561,6 +561,126 @@ for (const layout of ['carousel', 'grid']) {
   await rp.close();
 }
 
+// ── Progress Bar → milestone layout: one-line texts, first at the start, equal spacing, % icon, icon picture link ──
+{
+  data.cartRecord = null; data.csRecord = null; data.upsellRecord = null;
+  const savedPb = data.pbRecord;
+  const tier = (id, min, description, icon, extra = {}) => ({ id, min_value: min, description, reward_type: 'free_shipping', icon_preset: icon, reward_products: [], reward_pricing: 'regular', reward_variants: {}, reward_badge_label: null, ...extra });
+  data.pbRecord = { is_enabled: 1, mode: 'amount', placement: 'top', show_on_empty: 1, tiers: [
+    tier(1, 799, 'Free shipping on your order', 'gift'),
+    tier(2, 1000, 'Extra 5% off everything', 'star', { icon_image: 'https://img.test/saved-icon.svg' }),
+    tier(3, 12000, 'VIP club membership', 'trophy'),
+  ] };
+  const ms = await ctx.newPage();
+  ms.on('pageerror', (e) => errors.push(e.message));
+  await ms.goto('https://admin.test/app/cartdrawer');
+  await ms.waitForSelector('text=Announcements');
+  await ms.locator('[data-section="progressBar"] > button').click();
+  await ms.waitForTimeout(400);
+  const look = () => ms.evaluate(() => {
+    const box = document.querySelector('.cart-preview-progress');
+    const labels = [...box.querySelectorAll('[data-ms-label]')].map((l) => l.getBoundingClientRect());
+    const texts = [...box.querySelectorAll('[data-ms-text]')];
+    const circles = [...box.querySelectorAll('[data-ms-label]')].map((l) => l.previousElementSibling);
+    const b = box.getBoundingClientRect();
+    return {
+      nowrap: texts.map((t) => getComputedStyle(t).whiteSpace),
+      lines: texts.map((t) => Math.round(t.getBoundingClientRect().height / (parseFloat(getComputedStyle(t).lineHeight) || 10))),
+      apart: labels.every((r, i) => i === 0 || r.left >= labels[i - 1].right + 4),
+      inside: labels.every((r) => r.left >= b.left && r.right <= b.right),
+      centers: circles.map((c) => { const r = c.getBoundingClientRect(); return Math.round((r.left + r.right) / 2); }),
+      trackLeft: Math.round(circles[0].parentElement.parentElement.getBoundingClientRect().left),
+      icons: circles.map((c) => (c.querySelector('img') ? c.querySelector('img').getAttribute('src') : c.innerHTML.includes('M6 3a3') ? 'percent' : 'svg')),
+    };
+  });
+  const before = await look();
+  check('milestones (editor): a saved icon picture link loads back into the preview', before.icons[1] === 'https://img.test/saved-icon.svg', JSON.stringify(before.icons));
+  check('milestones (editor): texts wrap by default', before.nowrap.every((w) => w === 'normal'), JSON.stringify(before.nowrap));
+
+  await ms.getByRole('switch', { name: 'Keep milestone text on one line' }).click();
+  await ms.getByRole('switch', { name: 'Place the first milestone at the start of the bar' }).click();
+  await ms.getByLabel('Milestone spacing').selectOption('even');
+  await ms.getByRole('button', { name: 'Change milestone icon' }).click();
+  await ms.getByRole('button', { name: 'Percent' }).click();
+  await ms.waitForTimeout(300);
+  const after = await look();
+  await ms.locator('.cart-preview-progress').screenshot({ path: path.join(shotDir, 'milestones-editor.png') });
+  check('milestones (editor): one-line texts stay on one line, apart and inside the preview', after.nowrap.every((w) => w === 'nowrap') && after.lines.every((n) => n === 1) && after.apart && after.inside, JSON.stringify(after));
+  check('milestones (editor): first at the start + equal spacing move the icons', Math.abs(after.centers[0] - after.trackLeft) <= 1 && Math.abs((after.centers[1] - after.centers[0]) - (after.centers[2] - after.centers[1])) <= 1, JSON.stringify({ centers: after.centers, trackLeft: after.trackLeft }));
+  check('milestones (editor): the % icon shows in the preview', after.icons[0] === 'percent', JSON.stringify(after.icons));
+
+  // Milestone 2: a bad link shows an error; a good one replaces its icon.
+  await ms.getByRole('button', { name: 'Next →' }).click();
+  await ms.getByRole('button', { name: 'Change milestone icon' }).click();
+  const linkField = ms.getByLabel('Or use your own icon (picture link)');
+  await linkField.fill('http://not-secure.test/icon.png');
+  await ms.waitForTimeout(150);
+  check('milestones (editor): a link that is not https shows an error', (await ms.locator('text=Use a picture link that starts with https://').count()) === 1);
+  await linkField.fill('https://img.test/new-icon.svg');
+  await ms.keyboard.press('Escape');
+  await ms.waitForTimeout(300);
+  check('milestones (editor): the picture link becomes the icon in the preview', (await look()).icons[1] === 'https://img.test/new-icon.svg');
+
+  const savesBefore = saves.length;
+  await ms.getByRole('button', { name: 'Save', exact: true }).click();
+  await ms.waitForTimeout(800);
+  const pbSave = saves.slice(savesBefore).find((s) => s.path === '/api/progress-bar')?.body || {};
+  check('milestones save: icons and picture links go to /api/progress-bar', pbSave.tiers?.[0]?.icon_preset === 'percent' && pbSave.tiers?.[1]?.icon_image === 'https://img.test/new-icon.svg' && pbSave.tiers?.[2]?.icon_image === '', JSON.stringify(pbSave.tiers?.map((t) => [t.icon_preset, t.icon_image])));
+  const blob = JSON.parse((await ms.evaluate(() => window.__LEGACY__))?.progress_data || '{}');
+  check('milestones save: layout settings and the picture link go to the storefront blob', blob.labelOneLine === true && blob.firstAtStart === true && blob.spacing === 'even' && blob.tiers?.[1]?.iconImage === 'https://img.test/new-icon.svg' && blob.tiers?.[0]?.icon === 'percent', JSON.stringify({ l: blob.labelOneLine, f: blob.firstAtStart, s: blob.spacing, t: blob.tiers?.map((t) => [t.icon, t.iconImage]) }));
+  await ms.close();
+  data.pbRecord = savedPb;
+}
+
+// ── Progress Bar → Progress mode: switching to item count gives item milestones (₹799 was "799 items") ──
+{
+  data.cartRecord = null; data.csRecord = null; data.upsellRecord = null;
+  const savedPb = data.pbRecord;
+  const tier = (id, min, description, icon) => ({ id, min_value: min, description, reward_type: 'free_shipping', icon_preset: icon, reward_products: [], reward_pricing: 'regular', reward_variants: {}, reward_badge_label: null });
+  data.pbRecord = { is_enabled: 1, mode: 'amount', placement: 'top', show_on_empty: 1, tiers: [tier(1, 799, 'Free shipping', 'gift'), tier(2, 1500, '5% off', 'star'), tier(3, 2500, 'Free gift', 'trophy')] };
+  const pm = await ctx.newPage();
+  pm.on('pageerror', (e) => errors.push(e.message));
+  await pm.goto('https://admin.test/app/cartdrawer');
+  await pm.waitForSelector('text=Announcements');
+  await pm.locator('[data-section="progressBar"] > button').click();
+  await pm.waitForTimeout(500);
+  const bar = () => pm.locator('.cart-preview-progress').first().innerText();
+  const tierValues = async () => {
+    const out = [];
+    for (let i = 0; i < 3; i += 1) {
+      await pm.getByRole('button', { name: new RegExp(`^Tier ${i + 1}`) }).first().click().catch(() => {});
+      await pm.waitForTimeout(100);
+      out.push(await pm.getByLabel(/^(Minimum item count|Minimum spend)/).inputValue());
+    }
+    return out;
+  };
+  check('progress mode: amount milestones in the preview', (await bar()).includes('₹799.00') && (await bar()).includes('₹2,500.00'), await bar());
+  await pm.getByLabel('Progress mode').selectOption('count');
+  await pm.waitForTimeout(400);
+  const counted = await bar();
+  check('progress mode: switching to item count gives 1, 2, 3 items (not 799 items)', !/799|1500|2500/.test(counted) && counted.includes('2 items') && counted.includes('3 items'), JSON.stringify(counted));
+  // The first milestone is now reached: its own message shows for 2.5 s, then the next one's.
+  await pm.locator('.cart-preview-progress', { hasText: 'away from unlocking' }).first().waitFor({ timeout: 5000 }).catch(() => {});
+  check('progress mode: the message names items', (await bar()).includes("You're 1 item away from unlocking 5% off!"), JSON.stringify((await bar()).split('\n')[0]));
+  check('progress mode: the switch says what the milestones became', (await pm.locator('.Polaris-Labelled__HelpText', { hasText: 'Milestones are now 1, 2 and 3 items' }).count()) === 1);
+  await pm.screenshot({ path: path.join(shotDir, 'progress-mode-count.png') });
+  // Save: the storefront blob and /api/progress-bar get the item values in every copy.
+  const savesBefore = saves.length;
+  await pm.getByRole('button', { name: 'Save', exact: true }).click();
+  await pm.waitForTimeout(800);
+  const blob = JSON.parse((await pm.evaluate(() => window.__LEGACY__))?.progress_data || '{}');
+  check('progress mode save: the storefront gets 1, 2, 3 in every copy (no stale ₹799 minValue)', blob.mode === 'count' && JSON.stringify(blob.tiers?.map((t) => [t.minimumSpend, t.minValue, t.minQuantity])) === '[[1,1,1],[2,2,2],[3,3,3]]', JSON.stringify(blob.tiers?.map((t) => [t.minimumSpend, t.minValue, t.minQuantity])));
+  const pbSave = saves.slice(savesBefore).find((s) => s.path === '/api/progress-bar')?.body || {};
+  check('progress mode save: /api/progress-bar gets count mode with min_value = min_quantity', pbSave.mode === 'count' && JSON.stringify(pbSave.tiers?.map((t) => [t.min_value, t.min_quantity])) === '[[1,1],[2,2],[3,3]]', JSON.stringify(pbSave.tiers?.map((t) => [t.min_value, t.min_quantity])));
+  // Back to amount: the amounts come back.
+  await pm.getByLabel('Progress mode').selectOption('amount');
+  await pm.waitForTimeout(400);
+  const back = await bar();
+  check('progress mode: switching back puts ₹799 / ₹1,500 / ₹2,500 back', back.includes('₹799.00') && back.includes('₹1,500.00') && back.includes('₹2,500.00') && !back.includes('items'), JSON.stringify(back));
+  await pm.close();
+  data.pbRecord = savedPb;
+}
+
 // ── Sidebar: opening the section under a long open one starts at its header, not its end ──
 {
   const sb = await ctx.newPage();

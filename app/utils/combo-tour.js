@@ -41,8 +41,8 @@ export const COMBO_TOUR_STEPS = [
   },
   {
     id: 'discount', page: 'builder', target: '[data-tour="combo-discount"]', beforeStep: 'discount',
-    title: 'Add a discount',
-    body: 'Under Offer, turn on the coupon to reward shoppers who build a bundle. Pick an existing discount, or create a new one right here.',
+    title: 'Set your offer',
+    body: 'Under Offer, right below your collections, set the tiers: what shoppers get as their box fills up, like 5% off at 2 items and 10% off at 4. Older designs can use a coupon here instead.',
   },
   {
     id: 'save', page: 'builder', target: '[data-tour="combo-save"]',

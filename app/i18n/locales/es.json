@@ -513,6 +513,7 @@
   "storefront.pay.save_amount": "(ahorras {amount})",
   "storefront.progress.all_unlocked": "¡Todas las recompensas desbloqueadas!",
   "storefront.progress.away": "¡Te faltan {amount} para desbloquear {reward}!",
+  "storefront.progress.items_away": "¡Te {count, plural, one {falta # artículo} other {faltan # artículos}} para desbloquear {reward}!",
   "storefront.progress.next_reward": "tu próxima recompensa",
   "storefront.progress.reached": "CONSEGUIDO",
   "storefront.progress.unlocked": "¡Enhorabuena! Has desbloqueado {reward}.",

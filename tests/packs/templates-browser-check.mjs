@@ -323,6 +323,59 @@ await check('a combo whose added product is gone (variant replaced): "Unavailabl
   }
 });
 
+// Packs have no tier limit (they used to stop at 6).
+const tiersN = (n) => Array.from({ length: n }, (_, i) => ({ quantity: i + 1, name: '', badge: i === 8 ? 'Best value' : '', discountType: i ? 'percentage' : 'none', discountValue: i ? i * 2 : 0 }));
+const overlaps = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+const rects = (page, selector) => page.locator(selector).evaluateAll((nodes) => nodes.map((node) => { const r = node.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; }));
+
+await check('12 tiers on a 360px phone: the rail wraps without overlaps, the ladder scrolls inside itself; 6 tiers look as before', async () => {
+  const phone = { width: 360, height: 900 };
+  {
+    const { page, context, errors } = await open({ packs: [singlePack('rail', { tiers: tiersN(12) })], variantInput: '401', viewport: phone });
+    const buttons = page.locator('.brix-packs-rail button');
+    assert.equal(await buttons.count(), 12);
+    assert.equal(await page.locator('.brix-packs-rail').getAttribute('data-many'), '1');
+    const boxes = await rects(page, '.brix-packs-rail button');
+    assert.ok(new Set(boxes.map((b) => Math.round(b.top))).size >= 2, 'the rail wraps onto more rows');
+    for (let i = 0; i < boxes.length; i += 1) for (let j = i + 1; j < boxes.length; j += 1) assert.ok(!overlaps(boxes[i], boxes[j]), `segments ${i + 1} and ${j + 1} overlap`);
+    const labels = await rects(page, '.brix-packs-rail button small');
+    labels.forEach((label, i) => assert.ok(label.left >= boxes[i].left - 1 && label.right <= boxes[i].right + 1, `label ${i + 1} sticks out of its segment`));
+    const badge = (await rects(page, '.brix-packs-rail .brix-packs-badge'))[0];
+    boxes.forEach((box, i) => { if (i !== 8) assert.ok(!overlaps(badge, box), `the badge covers segment ${i + 1}`); });
+    await buttons.nth(11).click();
+    assert.equal(await buttons.nth(11).getAttribute('aria-checked'), 'true', 'the 12th tier can be chosen');
+    assert.match(await page.locator('.brix-packs-railprice').textContent(), /Save|₹/);
+    await noSideScroll(page);
+    assert.deepEqual(errors, []);
+    await shot(page, 'rail-12-tiers-phone');
+    await context.close();
+  }
+  {
+    const { page, context, errors } = await open({ packs: [singlePack('ladder', { tiers: tiersN(12) })], variantInput: '401', viewport: phone });
+    assert.equal(await page.locator('.brix-packs-ladder-node').count(), 12);
+    const scroller = page.locator('.brix-packs-ladder-scroll');
+    assert.equal(await scroller.count(), 1);
+    assert.equal(await scroller.evaluate((node) => node.scrollWidth > node.clientWidth), true, 'the ladder scrolls sideways');
+    const labels = await rects(page, '.brix-packs-ladder-node small');
+    for (let i = 1; i < labels.length; i += 1) assert.ok(labels[i].left >= labels[i - 1].right, `ladder labels ${i} and ${i + 1} touch`);
+    await noSideScroll(page);
+    assert.deepEqual(errors, []);
+    await shot(page, 'ladder-12-tiers-phone');
+    await context.close();
+  }
+  for (const preset of ['rail', 'ladder']) {
+    const { page, context, errors } = await open({ packs: [singlePack(preset, { tiers: tiersN(6) })], variantInput: '401', viewport: phone });
+    if (preset === 'rail') {
+      assert.equal(await page.locator('.brix-packs-rail').getAttribute('data-many'), null);
+      assert.equal(new Set((await rects(page, '.brix-packs-rail button')).map((b) => Math.round(b.top))).size, 1, '6 tiers stay on one row');
+    } else {
+      assert.equal(await page.locator('.brix-packs-ladder-scroll').count(), 0, '6 steps need no scroller');
+    }
+    assert.deepEqual(errors, [], preset);
+    await context.close();
+  }
+});
+
 await check('every new template fits a 360px phone without sideways scroll', async () => {
   for (const preset of ['rail', 'list', 'ladder', 'stack', 'offer_rows']) {
     const { page, context, errors } = await open({ packs: [pack(preset, { customization: customization(preset, { band: { enabled: true, target: 'all' } }) })], viewport: { width: 360, height: 900 } });

@@ -94,6 +94,12 @@ export const defaultCartEditorState = {
       hideMilestoneAmount: false,
       // Pinned while the cart's items scroll (top, or bottom with placement bottom).
       sticky: false,
+      // Milestone layout: texts on one line (moved apart, never wrapped),
+      // spacing 'amount' (where each amount falls) | 'even', and the first
+      // milestone at the start of the bar. Blob only (progress_data).
+      labelOneLine: false,
+      spacing: 'amount',
+      firstAtStart: false,
       colors: {
         background: '#e5e7eb',
         fill: '#10b981',

@@ -24,6 +24,7 @@ import { useGuide } from './GuideProvider';
 import { GUIDE_MODULE_META, homeCustomizeTarget } from './guide-meta';
 import { guideStep, guideSteps, stepOnPage } from '../../utils/guide.shared.js';
 import { GUIDE_REVEAL_EVENT } from '../../utils/guide-runtime';
+import { sidekickSpace } from '../../utils/sidekick-space';
 
 const FIND_WAIT_MS = 5000;
 const POLL_MS = 200;
@@ -56,19 +57,22 @@ function placeTip(rect, tipH) {
   const vw = usableRight();
   const vh = window.innerHeight;
   const h = tipH || 170;
+  // The tooltip's bottom never goes into the strip Shopify's Sidekick bar covers.
+  const floor = vh - Math.max(EDGE, sidekickSpace());
+  const sideTop = Math.max(EDGE, Math.min(rect.top, floor - h));
   const left = Math.min(Math.max(rect.left, EDGE), Math.max(EDGE, vw - TIP_W - EDGE));
-  const below = vh - (rect.top + rect.height + PAD);
+  const below = floor - (rect.top + rect.height + PAD);
   const above = rect.top - PAD;
   const rightSpace = vw - (rect.left + rect.width + PAD);
-  const besideRight = { top: Math.min(Math.max(rect.top, EDGE), vh - h - EDGE), left: rect.left + rect.width + PAD + TIP_GAP };
+  const besideRight = { top: sideTop, left: rect.left + rect.width + PAD + TIP_GAP };
   // A setting in an editor's left sidebar: beside it, over the preview, so the next rows stay visible.
   if (rect.left < 24 && rect.width <= 520 && rightSpace >= TIP_W + TIP_GAP + EDGE) return besideRight;
-  if (below >= h + TIP_GAP + EDGE) return { top: rect.top + rect.height + PAD + TIP_GAP, left };
+  if (below >= h + TIP_GAP) return { top: rect.top + rect.height + PAD + TIP_GAP, left };
   if (above >= h + TIP_GAP + EDGE) return { top: rect.top - PAD - TIP_GAP - h, left };
   // Beside it (tall targets such as an open settings section).
   if (rightSpace >= TIP_W + TIP_GAP + EDGE) return besideRight;
-  if (rect.left - PAD >= TIP_W + TIP_GAP + EDGE) return { top: Math.min(Math.max(rect.top, EDGE), vh - h - EDGE), left: rect.left - PAD - TIP_GAP - TIP_W };
-  return { top: Math.max(EDGE, vh - h - EDGE), left };
+  if (rect.left - PAD >= TIP_W + TIP_GAP + EDGE) return { top: sideTop, left: rect.left - PAD - TIP_GAP - TIP_W };
+  return { top: Math.max(EDGE, floor - h), left };
 }
 
 export default function GuideSpotlight() {

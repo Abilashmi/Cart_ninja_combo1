@@ -513,6 +513,7 @@
   "storefront.pay.save_amount": "({amount} की बचत)",
   "storefront.progress.all_unlocked": "सारे इनाम मिल गए!",
   "storefront.progress.away": "{reward} पाने से आप बस {amount} दूर हैं!",
+  "storefront.progress.items_away": "{reward} पाने से आप बस {count, plural, one {# आइटम} other {# आइटम}} दूर हैं!",
   "storefront.progress.next_reward": "आपका अगला इनाम",
   "storefront.progress.reached": "मिल गया",
   "storefront.progress.unlocked": "बधाई हो! आपको {reward} मिल गया!",

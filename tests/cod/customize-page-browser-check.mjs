@@ -526,7 +526,21 @@ if (scenario === 'live') {
   const rangePay = page.getByLabel('Show “Pay online” when the order is outside these amounts');
   check('Order value: "Pay online" on the refusal screen is on by default', await rangePay.isChecked());
   await rangePay.uncheck();
-  await page.getByLabel('Message below the minimum').fill('Add {remaining} more to order');
+  // The below-minimum message lives in COD button → Cart drawer; Eligibility links to it.
+  check('Eligibility: no below-minimum message field, a link to Cart drawer instead', (await page.getByLabel('Message below the minimum').count()) === 0
+    && (await page.getByRole('button', { name: 'COD button → Cart drawer' }).count()) === 1);
+  await page.getByLabel('Minimum order').fill('2000');
+  await page.getByRole('button', { name: 'COD button → Cart drawer' }).click();
+  await page.waitForTimeout(250);
+  check('the link opens Cart drawer', (await row('Cart drawer').getAttribute('aria-expanded')) === 'true');
+  const belowMin = page.getByLabel('Message below the minimum');
+  await belowMin.fill('Add {remaining} more to order');
+  await page.waitForTimeout(250);
+  check('Cart drawer: the message field, with the minimum named', /now INR 2000/.test(await page.locator('.bcz-body').textContent()), (await page.locator('.bcz-body').textContent()).match(/Shown under the greyed[^.]*\./)?.[0]);
+  const greyed = await page.locator('.bcz-screen').textContent();
+  check('preview: the greyed COD button shows the message', /Add ₹701(\.00)? more to order/.test(greyed), greyed.slice(0, 300));
+  await openSec('Eligibility');
+  await page.getByLabel('Minimum order').fill('299');
   const tagInput = page.getByLabel('Excluded product tags');
   await tagInput.fill('fragile');
   await page.locator('.bcod-tags').getByRole('button', { name: 'Add' }).click();

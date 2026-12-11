@@ -682,6 +682,15 @@ export default function CodCustomizePage() {
                 <FormLayout>
                   <Text as="h3" variant="headingMd">COD button text</Text>
                   <TextField label="Button text" value={form.drawerText} onChange={set('drawerText')} error={errors.drawerText} maxLength={60} autoComplete="off" helpText={priceTagHelp(form.drawerText, 'cart total')} />
+                  <TextField
+                    label="Message below the minimum"
+                    value={form.belowMinText}
+                    onChange={set('belowMinText')}
+                    placeholder="Available on orders from {amount}"
+                    maxLength={80}
+                    autoComplete="off"
+                    helpText={`Shown under the greyed COD button while the cart is below your minimum order (${Number(form.minOrder) > 0 ? `now ${data.currencyCode} ${form.minOrder}` : 'none set yet, so it isn’t shown'}; set it in Charges & rules → Eligibility). Also used on the product page’s COD option. {amount} = the minimum, {remaining} = how much more to add, e.g. “Add {remaining} more to order”. Empty = “Available on orders from …” in the shopper’s language; your own words show as written.`}
+                  />
                 </FormLayout>
               </Card>
               <Card>
@@ -1170,15 +1179,10 @@ export default function CodCustomizePage() {
                 <TextField label="Minimum order" type="number" min={0} value={form.minOrder} onChange={set('minOrder')} placeholder="No minimum" prefix={data.currencyCode} error={errors.minOrder} autoComplete="off" />
                 <TextField label="Maximum order" type="number" min={0} value={form.maxOrder} onChange={set('maxOrder')} placeholder="No maximum" prefix={data.currencyCode} error={errors.maxOrder} autoComplete="off" />
               </FormLayout.Group>
-              <TextField
-                label="Message below the minimum"
-                value={form.belowMinText}
-                onChange={set('belowMinText')}
-                placeholder="Available on orders from {amount}"
-                maxLength={80}
-                autoComplete="off"
-                helpText="Shown on the greyed COD button. {amount} = the minimum, {remaining} = how much more to add, e.g. “Add {remaining} more to order”. Empty = “Available on orders from …” in the shopper’s language; your own words show as written."
-              />
+              <Text as="p" variant="bodySm" tone="subdued">
+                The message under the greyed COD button below the minimum is in{' '}
+                <Button variant="plain" onClick={() => toggleSection('position')}>COD button → Cart drawer</Button>.
+              </Text>
               <Checkbox
                 label="Show “Pay online” when the order is outside these amounts"
                 checked={form.rangePayOnline}

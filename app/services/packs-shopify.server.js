@@ -6,7 +6,7 @@
  *   - verifying that the checkout discount is really installed and active
  */
 import { PackError, saveStorefrontDiscountState } from './packs.server';
-import { calculateTier, calculateComboTier, currencyDecimals, normalizeTiers, toGid, toNumericId, validateVariantCoverage, validateExtraProducts, sanitizeExtraProducts, normalizeVariantIds, sanitizeComboItems, comboTierQuantity, validateComboTiers, sanitizeAppliesTo, appliesProductIds, appliesCollectionIds, isSharedPack, MAX_FROZEN_PRODUCTS } from '../utils/packs.shared.js';
+import { calculateTier, calculateComboTier, currencyDecimals, normalizeTiers, toGid, toNumericId, validateVariantCoverage, validateExtraProducts, sanitizeExtraProducts, normalizeVariantIds, sanitizeComboItems, comboTierQuantity, validateComboTiers, sanitizeAppliesTo, appliesProductIds, appliesCollectionIds, isSharedPack, MAX_FROZEN_PRODUCTS, TIERS_ALWAYS_SYNCED } from '../utils/packs.shared.js';
 
 export const PACKS_FUNCTION_HANDLE = 'brix-packs-discount';
 export const PACKS_DISCOUNT_TITLE = 'BRIX Packs';
@@ -471,8 +471,9 @@ export const PACKS_CONFIG_BYTE_LIMIT = 9000;
 const byteLength = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
 
 /**
- * Keep the config under the metafield limit without changing any pack that doesn't use extra
- * products (those are always kept, exactly as before). Packs with extra products are added in id
+ * Keep the config under the metafield limit without changing any small pack (no extra products,
+ * combo items or more products / collections, and at most TIERS_ALWAYS_SYNCED tiers: those are
+ * always kept, exactly as before). The others are added in id
  * order while they fit; one that doesn't is left out, and since the storefront only offers a pack
  * the config really holds at its current version, it is simply not offered (never mispriced).
  * Returns { config, skipped: [pack ids] }.
@@ -480,8 +481,10 @@ const byteLength = (value) => new TextEncoder().encode(JSON.stringify(value)).le
 export function fitPacksConfig(config, limit = PACKS_CONFIG_BYTE_LIMIT) {
   if (byteLength(config) <= limit) return { config, skipped: [] };
   const entries = Object.entries(config.packs);
-  // Packs with extra products or Fixed Combo items are the ones that can grow; the rest always stay.
-  const grows = (pack) => Boolean(pack.extraProducts) || pack.packType === 'combo' || Boolean(pack.applies);
+  // Packs with extra products, Fixed Combo items, more products / collections or more tiers than
+  // Packs used to allow are the ones that can grow; the rest always stay.
+  const grows = (pack) => Boolean(pack.extraProducts) || pack.packType === 'combo' || Boolean(pack.applies)
+    || (Array.isArray(pack.tiers) && pack.tiers.length > TIERS_ALWAYS_SYNCED);
   const fixed = entries.filter(([, pack]) => !grows(pack));
   const variable = entries.filter(([, pack]) => grows(pack)).sort((a, b) => Number(a[0]) - Number(b[0]));
   const kept = Object.fromEntries(fixed);
@@ -644,7 +647,7 @@ export async function syncCheckoutDiscount(admin, activePacks, { install = true,
       if (existing) await writePacksVariables(admin, existing.id, variables);
     }
     if (written.skipped?.length) {
-      return { ok: false, warning: { code: 'config_too_large', message: 'Too many Packs with extra products to sync to checkout at once, so some are not live. Remove extra products from a Pack or turn one off.' } };
+      return { ok: false, warning: { code: 'config_too_large', message: 'Too many Packs with extra products, combo products or many tiers to sync to checkout at once, so some are not live. Remove some tiers or products from a Pack, or turn one off.' } };
     }
     return { ok: true, warning: null };
   } catch (error) {

@@ -324,7 +324,7 @@
     "srcHash": "0c5cc8c9"
   },
   "admin.home.embed_help": {
-    "status": "ai",
+    "status": "needs-review",
     "srcHash": "693c3584"
   },
   "admin.home.embed_live": {
@@ -332,7 +332,7 @@
     "srcHash": "ba2212a3"
   },
   "admin.home.embed_live_help": {
-    "status": "ai",
+    "status": "needs-review",
     "srcHash": "913620c8"
   },
   "admin.home.embed_off": {
@@ -340,7 +340,7 @@
     "srcHash": "78cb15c8"
   },
   "admin.home.embed_off_help": {
-    "status": "ai",
+    "status": "needs-review",
     "srcHash": "657b10c1"
   },
   "admin.home.embed_on": {
@@ -2086,6 +2086,10 @@
   "storefront.progress.away": {
     "status": "ai",
     "srcHash": "3b2fc4f2"
+  },
+  "storefront.progress.items_away": {
+    "status": "ai",
+    "srcHash": "57ae4c66"
   },
   "storefront.progress.next_reward": {
     "status": "ai",

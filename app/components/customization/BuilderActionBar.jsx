@@ -32,6 +32,7 @@ export function BuilderActionBar({
   canPreview,
   issueCount = 0,
   saveDisabled = false,
+  draftNote = '',
 }) {
   const status = saveStatus ? STATUS[saveStatus] : null;
 
@@ -77,6 +78,10 @@ export function BuilderActionBar({
             <span className="bac-ab-dot" style={{ background: '#c4c8cd' }} />
             Not saved yet
           </span>
+        )}
+
+        {draftNote && (
+          <span className="bac-ab-status" data-testid="combo-draft-note" style={{ color: '#6d7175', fontWeight: 500 }}>{draftNote}</span>
         )}
 
         {issueCount > 0 && (

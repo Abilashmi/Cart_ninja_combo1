@@ -747,7 +747,7 @@ function ProgressSectionComponent({ config, updateConfig, expanded, onToggle, Co
         <StylePicker label="Style" value={style} options={TOP_STYLES} onChange={(v) => updateConfig('qs_top_style', v)} />
         {style !== 'none' && (
           <>
-            <TextField label="Heading" value={val(config, 'qs_top_title')} onChange={(v) => updateConfig('qs_top_title', v)} autoComplete="off" helpText="Empty = no heading. The message under it comes from Advanced → Offer." />
+            <TextField label="Heading" value={val(config, 'qs_top_title')} onChange={(v) => updateConfig('qs_top_title', v)} autoComplete="off" helpText="Empty = no heading. The message under it comes from Layout → Offer." />
             <Checkbox label="Stays at the top while scrolling" checked={isOn(config, 'qs_top_sticky')} onChange={(v) => updateConfig('qs_top_sticky', v)} />
             {isOn(config, 'qs_top_sticky') && (
               <>
@@ -796,7 +796,7 @@ function BarSectionComponent({ config, updateConfig, expanded, onToggle, ColorPi
       <FormLayout>
         <StylePicker label="Style" value={style} options={styles} onChange={(v) => updateConfig('qs_bar_style', v)} />
         {style === 'slots' && (
-          <Text as="p" variant="bodySm" tone="subdued">One box per item the next offer needs: added items show their picture (tap to take one out), the rest a +. Shown before anything is added. The message on top is the one under Advanced → Offer (e.g. &quot;Select {'{{remaining}}'} more to get {'{{tier}}'}&quot;).</Text>
+          <Text as="p" variant="bodySm" tone="subdued">One box per item the next offer needs: added items show their picture (tap to take one out), the rest a +. Shown before anything is added. The message on top is the one under Layout → Offer (e.g. &quot;Select {'{{remaining}}'} more to get {'{{tier}}'}&quot;).</Text>
         )}
         {style !== 'compact' && (
           <>

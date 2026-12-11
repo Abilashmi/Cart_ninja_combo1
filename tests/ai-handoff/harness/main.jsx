@@ -40,7 +40,7 @@ const BannerPage = () => (
 // The real Build a Combo builder, with mocked loader and mocked API endpoints.
 // window.__EMBED_STATUS (set per test) is what /api/theme-embed-status returns.
 const svgImage = (c) => 'data:image/svg+xml;utf8,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200" fill="${c}"/></svg>`);
-const TEMPLATE = { id: 5, title: 'My combo', active: false, page_handle: 'my-combo', config: { layout: 'layout2' } };
+const TEMPLATE = { id: 5, title: 'My combo', active: false, page_handle: 'my-combo', config: { layout: 'layout2' }, updatedAt: Date.parse('2026-12-01T10:00:00Z') };
 window.__saves = [];
 
 const router = createBrowserRouter([

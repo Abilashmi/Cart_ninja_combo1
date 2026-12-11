@@ -9,7 +9,7 @@ import usePackDraft, { draftKey } from './usePackDraft';
 import { useGuideReveal } from '../../utils/guide-runtime';
 import { formatMoney } from '../../utils/currency.shared';
 import {
-  CUSTOMIZATION_SCHEMA, PACK_TYPES, PACK_DESIGNS, MAX_TIERS, MAX_EXTRA_PRODUCTS, COMBO_MAX_ITEMS, COMBO_MAX_ITEM_QUANTITY, validateExtraProducts, validateComboTiers, comboTierQuantity, applyDesign, calculateTier, calculateComboTier, defaultCustomization, mergeCustomization, normalizeTiers, sanitizeCustomization, validateTiers, validateVariantCoverage, isSharedPack, sanitizeAppliesTo, MAX_APPLIES_PRODUCTS, MAX_APPLIES_COLLECTIONS,
+  CUSTOMIZATION_SCHEMA, PACK_TYPES, PACK_DESIGNS, MAX_EXTRA_PRODUCTS, COMBO_MAX_ITEMS, COMBO_MAX_ITEM_QUANTITY, validateExtraProducts, validateComboTiers, comboTierQuantity, applyDesign, calculateTier, calculateComboTier, defaultCustomization, mergeCustomization, normalizeTiers, sanitizeCustomization, validateTiers, validateVariantCoverage, isSharedPack, sanitizeAppliesTo, MAX_APPLIES_PRODUCTS, MAX_APPLIES_COLLECTIONS,
 } from '../../utils/packs.shared.js';
 
 const PREVIEW_ZOOM = 0.8;
@@ -1068,7 +1068,7 @@ export default function PackBuilder({ mode, pack, currency, planState, shop, ini
       const picked = pickedComboItems(result, [], form.productId);
       if (picked.skippedMain) setNotice(SKIPPED_MAIN);
       if (!picked.items.length) return;
-      setForm((current) => (current.tiers.length >= MAX_TIERS ? current : { ...current, tiers: [...current.tiers, { ...comboTier(), items: picked.items }] }));
+      setForm((current) => ({ ...current, tiers: [...current.tiers, { ...comboTier(), items: picked.items }] }));
     } catch {
       setError({ message: 'Could not open the Shopify product picker. Please try again.' });
     }
@@ -1098,7 +1098,7 @@ export default function PackBuilder({ mode, pack, currency, planState, shop, ini
         <BlockStack gap="100">
           <InlineStack gap="200" blockAlign="center">
             <Text as="h2" variant="headingMd">Pack tiers</Text>
-            <Badge>{`${form.tiers.length} of ${MAX_TIERS}`}</Badge>
+            <Badge>{`${form.tiers.length} ${isCombo ? (form.tiers.length === 1 ? 'pack' : 'packs') : (form.tiers.length === 1 ? 'tier' : 'tiers')}`}</Badge>
           </InlineStack>
           <Text as="p" tone="subdued">
             {currentType.id === 'combo'
@@ -1248,9 +1248,9 @@ export default function PackBuilder({ mode, pack, currency, planState, shop, ini
             </div>
           );
         })}
-        <button type="button" className="pc-add" disabled={form.tiers.length >= MAX_TIERS} onClick={addTier}>
+        <button type="button" className="pc-add" onClick={addTier}>
           <span style={{ width: 18, height: 18, display: 'inline-flex' }}><Icon source={PlusIcon} tone="inherit" /></span>
-          {form.tiers.length >= MAX_TIERS ? `Maximum of ${MAX_TIERS} ${isCombo ? 'packs' : 'tiers'} reached` : isCombo ? 'Add pack' : 'Add tier'}
+          {isCombo ? 'Add pack' : 'Add tier'}
         </button>
       </BlockStack>
     </Card>
