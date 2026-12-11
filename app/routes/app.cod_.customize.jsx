@@ -38,11 +38,12 @@ import { syncPartialCodPaymentRule } from '../services/partial-cod.server';
 import { sendCodTestEvents } from '../services/cod-tracking.server';
 import { smsProviderStatus, otpWalletOn, OTP_PRICE_PAISE } from '../services/cod-sms.server';
 import { listActiveDiscounts } from '../services/discounts.server';
-import { sanitizeCodSettings, DEFAULT_COD_SETTINGS, COD_PRODUCT_BUTTON_LIMITS, COD_FEE_LABEL_DEFAULT, COD_FEE_PERCENT_MAX, COD_PICK_MAX, codButtonLook, hasPriceTags, codCharges } from '../utils/cod.shared';
-import { partialCodSplit } from '../utils/partial-cod.shared.js';
+import { sanitizeCodSettings, DEFAULT_COD_SETTINGS, COD_PRODUCT_BUTTON_LIMITS, COD_FEE_LABEL_DEFAULT, COD_FEE_PERCENT_MAX, COD_PICK_MAX, COD_FEE_RANGES_MAX, COD_FEE_RULES_MAX, COD_FEE_RULE_PICK_MAX, codButtonLook, hasPriceTags, codCharges } from '../utils/cod.shared';
+import { partialCodSplit, PARTIAL_COD_LIMITS, PARTIAL_COD_RANGES_MAX, PARTIAL_COD_RULES_MAX, PARTIAL_COD_RULE_PICK_MAX } from '../utils/partial-cod.shared.js';
 import LogoUploader from '../components/cod/LogoUploader';
 import ChipInput from '../components/cod/ChipInput';
 import { buildCodScreen, cartSliderMax, suggestedValue } from '../components/cod/CodPreview';
+import { RangesField, RulesField } from '../components/cod/CodRangeFields';
 import { CodFlow, PlacementPicker, COMBO_PLACEMENT_OPTIONS, FeeSummary, ExcludedTagsInput } from '../components/cod/CodSettingsCards';
 import {
   toForm, toSettings, formErrors, secretsPatch, PB_SIZES, HEX, RADII,
@@ -339,7 +340,7 @@ const GROUPS = [
     title: 'Product page payments',
     items: [
       { id: 'payoptions', label: 'Payment options', icon: PaymentIcon, preview: 'product', fields: ['ppOnlineLabel', 'ppCodLabel', 'ppOnlineButton'], toggle: (f) => f.pp.enabled },
-      { id: 'prepaid', label: 'Prepaid discount', icon: CreditCardPercentIcon, preview: 'product', fields: ['ppPercent', 'ppMinSubtotal', 'ppMaxDiscount', 'ppTitle'], toggle: (f) => f.pp.prepaid.enabled && (!f.pp.enabled || f.pp.online.enabled) },
+      { id: 'prepaid', label: 'Prepaid discount', icon: CreditCardPercentIcon, preview: 'product', fields: ['ppPercent', 'ppAmount', 'ppMinSubtotal', 'ppMaxDiscount', 'ppTitle'], toggle: (f) => f.pp.prepaid.enabled && (!f.pp.enabled || f.pp.online.enabled) },
       {
         id: 'paydesign', label: 'Payment options design', icon: ColorIcon, preview: 'product',
         fields: ['pp_onlineColor', 'pp_codColor', 'pp_cardBackground', 'pp_borderColor', 'pp_selectedBackground', 'pp_badgeBackground', 'pp_badgeText'],
@@ -349,10 +350,10 @@ const GROUPS = [
   {
     title: 'Charges & rules',
     items: [
-      { id: 'fee', label: 'COD fee', icon: ReceiptIcon, preview: 'sheet', fields: ['codFee', 'codFeeLabel', 'codFeePercent', 'codFeePercentFrom', 'codFeeOwnAmount'], toggle: 'codFeeEnabled' },
+      { id: 'fee', label: 'COD fee', icon: ReceiptIcon, preview: 'sheet', fields: ['codFee', 'codFeeLabel', 'codFeePercent', 'codFeePercentFrom', 'codFeeRanges', 'codFeeRules'], toggle: 'codFeeEnabled' },
       // OTP SMS: shown only to stores on BRIX's SMS (prepaid OTP credits) or with their own MSG91 keys saved (smsShown).
       { id: 'sms', label: 'OTP SMS', icon: ChatIcon, preview: 'sheet', fields: ['msg91AuthKey', 'msg91TemplateId'] },
-      { id: 'partial', label: 'Partial COD', icon: CashRupeeIcon, preview: 'sheet', fields: ['partialAmount', 'partialPercent', 'partialMinOrder', 'partialMaxOrder'], toggle: 'partialEnabled' },
+      { id: 'partial', label: 'Partial COD', icon: CashRupeeIcon, preview: 'sheet', fields: ['partialAmount', 'partialPercent', 'partialMinOrder', 'partialMaxOrder', 'partialRanges', 'partialRules'], toggle: 'partialEnabled' },
       { id: 'fullpay', label: 'Full payment online', icon: CashRupeeIcon, preview: 'sheet', fields: ['fullMinOrder', 'fullMaxOrder', 'fullPicks'], toggle: 'fullEnabled' },
       { id: 'eligibility', label: 'Eligibility', icon: FilterIcon, preview: 'drawer', fields: ['minOrder', 'maxOrder', 'unlistedPicks'] },
       { id: 'fraud', label: 'Fraud protection', icon: ShieldCheckMarkIcon, preview: 'sheet', fields: ['dailyLimitPerPhone', 'blockedPincodes'] },
@@ -931,24 +932,19 @@ export default function CodCustomizePage() {
                       autoComplete="off"
                     />
                   </FormLayout.Group>
-                  <BlockStack gap="200">
-                    <Text as="h3" variant="headingSm">Products with their own fee</Text>
-                    <RefPicker type="product" value={form.codFeeOwnProducts} max={COD_PICK_MAX.products} onChange={set('codFeeOwnProducts')} />
-                    {form.codFeeOwnProducts.length > 0 && (
-                      <TextField
-                        label="Their COD fee"
-                        type="number"
-                        min={0}
-                        prefix={data.currencyCode}
-                        value={form.codFeeOwnAmount}
-                        onChange={set('codFeeOwnAmount')}
-                        placeholder="0"
-                        error={errors.codFeeOwnAmount}
-                        helpText={`An order of only these products pays ${money(Number(form.codFeeOwnAmount) || 0)} instead of the fee above. Mixed with other products, the order pays the higher of the two fees.`}
-                        autoComplete="off"
-                      />
-                    )}
-                  </BlockStack>
+                  <RangesField
+                    title="Fee by order value"
+                    help="Charge a different fee depending on the order value (after discounts). A range starts at From and ends just before Up to, so the next range starts where this one ends. Leave Up to empty for “and above”. Orders no range covers pay the fee amount above."
+                    rows={form.codFeeRanges} onChange={set('codFeeRanges')} currency={data.currencyCode} error={errors.codFeeRanges}
+                    flatType="flat" valueLabel="Fee" percentMax={COD_FEE_PERCENT_MAX} max={COD_FEE_RANGES_MAX}
+                  />
+                  <RulesField
+                    title="Fee by product" kind="fee" addLabel="Add a product fee"
+                    help="Products or collections with their own fee, charged once per order (not per item). An order of only these products pays the highest of their fees. Mixed with other products, it pays the higher of that and the fee above. A product in two rules pays the higher one."
+                    note="Collection rules are checked on Shopify’s own data when the order is priced. A cart drawer button price (if its text has {cod_fee}) can’t see collections, so it shows the fee without them; the popup shows the real one."
+                    rules={form.codFeeRules} onChange={set('codFeeRules')} currency={data.currencyCode} error={errors.codFeeRules}
+                    pickMax={{ ...COD_FEE_RULE_PICK_MAX, rules: COD_FEE_RULES_MAX }}
+                  />
                   <Checkbox
                     label="Show fee to customers"
                     helpText={form.showCodFee ? 'Its own line in the COD popup\'s order summary. To show it on a COD button, put {cod_fee} or {cod_price} in the button text.' : 'Still charged, but shown inside one "Delivery charges" line in the COD popup.'}
@@ -1030,6 +1026,19 @@ export default function CodCustomizePage() {
                     <TextField label="Offer from order value" type="number" min={0} value={form.partialMinOrder} onChange={set('partialMinOrder')} placeholder="No minimum" prefix={data.currencyCode} error={errors.partialMinOrder} autoComplete="off" />
                     <TextField label="Up to order value" type="number" min={0} value={form.partialMaxOrder} onChange={set('partialMaxOrder')} placeholder="No maximum" prefix={data.currencyCode} error={errors.partialMaxOrder} autoComplete="off" />
                   </FormLayout.Group>
+                  <RangesField
+                    title="Advance by order total"
+                    help="Ask for a different advance depending on the order total. A range starts at From and ends just before Up to; leave Up to empty for “and above”. An order in a range asks for that range’s advance instead of the one above; an advance of 0 means no part payment for that range."
+                    rows={form.partialRanges} onChange={set('partialRanges')} currency={data.currencyCode} error={errors.partialRanges}
+                    flatType="fixed" valueLabel="Advance" percentMax={PARTIAL_COD_LIMITS.percent[1]} max={PARTIAL_COD_RANGES_MAX}
+                  />
+                  <RulesField
+                    title="Advance by product" kind="advance" addLabel="Add a product advance" percentMax={PARTIAL_COD_LIMITS.percent[1]}
+                    help="Products or collections that need their own advance. A cart holding one of them asks for the highest of its advance and the one above."
+                    note="Collection rules are checked on Shopify’s own data in the popup. A cart drawer button’s {partial_cod_amount} can’t see collections, so it shows the amount without them."
+                    rules={form.partialRules} onChange={set('partialRules')} currency={data.currencyCode} error={errors.partialRules}
+                    pickMax={{ ...PARTIAL_COD_RULE_PICK_MAX, rules: PARTIAL_COD_RULES_MAX }}
+                  />
                   <Text as="p" tone="subdued">
                     {form.partialMode === 'charges' && advancedShipping
                       ? 'Example: the advance is the shipping of the delivery option the shopper picks plus your COD fee.'

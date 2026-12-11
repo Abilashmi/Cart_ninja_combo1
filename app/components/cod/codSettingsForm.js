@@ -5,7 +5,7 @@ import {
 } from '../../utils/cod.shared';
 import { isValidContinueUrl, sanitizeContinueShopping } from '../../utils/continue-shopping.shared';
 import {
-  DEFAULT_PRODUCT_PAYMENT, parsePrepaidPercent, parseMinSubtotal, PREPAID_PERCENT_MIN, PREPAID_PERCENT_MAX, PAY_HEX_RE,
+  DEFAULT_PRODUCT_PAYMENT, parsePrepaidPercent, parsePrepaidAmount, prepaidType, parseMinSubtotal, PREPAID_PERCENT_MIN, PREPAID_PERCENT_MAX, PAY_HEX_RE,
 } from '../../utils/product-payment.shared';
 
 /* ---------- form state <-> settings ---------- */
@@ -63,7 +63,7 @@ export function paymentForm(pp) {
     ...p,
     online: { ...p.online },
     cod: { ...p.cod },
-    prepaid: { ...p.prepaid, percent: String(p.prepaid.percent), minSubtotal: numText(p.prepaid.minSubtotal), maxDiscount: numText(p.prepaid.maxDiscount) },
+    prepaid: { ...p.prepaid, percent: String(p.prepaid.percent), amount: String(p.prepaid.amount ?? DEFAULT_PRODUCT_PAYMENT.prepaid.amount), minSubtotal: numText(p.prepaid.minSubtotal), maxDiscount: numText(p.prepaid.maxDiscount) },
     layout: { ...p.layout },
     appearance: { ...p.appearance },
   };
@@ -75,6 +75,7 @@ export function paymentSettings(pf) {
     prepaid: {
       ...pf.prepaid,
       percent: parsePrepaidPercent(pf.prepaid.percent) ?? pf.prepaid.percent,
+      amount: parsePrepaidAmount(pf.prepaid.amount) ?? pf.prepaid.amount,
       minSubtotal: parseMinSubtotal(pf.prepaid.minSubtotal) ?? pf.prepaid.minSubtotal,
       maxDiscount: parseMinSubtotal(pf.prepaid.maxDiscount) ?? pf.prepaid.maxDiscount,
     },
@@ -95,7 +96,9 @@ export const PAY_COLORS = [
 export function paymentErrors(pf) {
   const e = {};
   if (!pf) return e;
-  if (pf.prepaid.enabled && parsePrepaidPercent(pf.prepaid.percent) === null) {
+  if (pf.prepaid.enabled && prepaidType(pf.prepaid) === 'fixed') {
+    if (parsePrepaidAmount(pf.prepaid.amount) === null) e.ppAmount = 'Enter an amount of more than 0.';
+  } else if (pf.prepaid.enabled && parsePrepaidPercent(pf.prepaid.percent) === null) {
     e.ppPercent = `Enter a percentage from ${PREPAID_PERCENT_MIN} to ${PREPAID_PERCENT_MAX}.`;
   }
   if (parseMinSubtotal(pf.prepaid.minSubtotal) === null) e.ppMinSubtotal = 'Enter an amount of 0 or more, or leave it empty.';
@@ -123,8 +126,13 @@ export function toForm(s) {
     codFee: numText(s.codFee),
     codFeePercent: numText(s.codFeePercent),
     codFeePercentFrom: numText(s.codFeePercentFrom),
-    codFeeOwnProducts: s.codFeeProducts?.products || [],
-    codFeeOwnAmount: s.codFeeProducts?.products?.length ? numText(s.codFeeProducts.fee) : '',
+    // Fee by order value / by product, as text rows. The older single product
+    // group (codFeeProducts) opens as one more rule and is saved as one.
+    codFeeRanges: (s.codFeeRanges || []).map((r) => ({ from: numText(r.from), to: numText(r.to), type: r.type === 'percent' ? 'percent' : 'flat', value: r.value === 0 ? '0' : numText(r.value) })),
+    codFeeRules: [
+      ...(s.codFeeRules || []),
+      ...(s.codFeeProducts?.products?.length ? [{ fee: s.codFeeProducts.fee, products: s.codFeeProducts.products, collections: [] }] : []),
+    ].map((r) => ({ fee: r.fee === 0 ? '0' : numText(r.fee), products: r.products || [], collections: r.collections || [] })),
     showCodFee: s.showCodFee !== false,
     codFeeLabel: s.codFeeLabel,
     shippingFee: numText(s.shippingFee),
@@ -142,6 +150,9 @@ export function toForm(s) {
     partialMinOrder: numText(s.partialCod?.minOrder ?? 0),
     partialMaxOrder: numText(s.partialCod?.maxOrder ?? 0),
     partialOnly: Boolean(s.partialCod?.only),
+    // Advance by order total / by product, as text rows (see partial-cod.shared.js).
+    partialRanges: (s.partialCod?.ranges || []).map((r) => ({ from: numText(r.from), to: numText(r.to), type: r.type === 'percent' ? 'percent' : 'fixed', value: r.value === 0 ? '0' : numText(r.value) })),
+    partialRules: (s.partialCod?.rules || []).map((r) => ({ type: r.type === 'percent' ? 'percent' : 'fixed', value: numText(r.value), products: r.products || [], collections: r.collections || [] })),
     // Pay full amount online (settings.fullPay).
     fullEnabled: Boolean(s.fullPay?.enabled),
     fullMinOrder: numText(s.fullPay?.minOrder || ''),
@@ -218,7 +229,9 @@ export function toSettings(f) {
     codFee: Number(f.codFee) || 0,
     codFeePercent: Number(f.codFeePercent) || 0,
     codFeePercentFrom: Number(f.codFeePercentFrom) || 0,
-    codFeeProducts: { fee: Number(f.codFeeOwnAmount) || 0, products: f.codFeeOwnProducts || [] },
+    codFeeProducts: { fee: 0, products: [] },
+    codFeeRanges: (f.codFeeRanges || []).map((r) => ({ from: Number(r.from) || 0, to: Number(r.to) || 0, type: r.type, value: Number(r.value) || 0 })),
+    codFeeRules: (f.codFeeRules || []).map((r) => ({ fee: Number(r.fee) || 0, products: r.products, collections: r.collections })),
     showCodFee: f.showCodFee,
     codFeeLabel: f.codFeeLabel,
     shippingFee: Number(f.shippingFee) || 0,
@@ -308,14 +321,34 @@ export function toSettings(f) {
       minOrder: Number(f.partialMinOrder) || 0,
       maxOrder: Number(f.partialMaxOrder) || 0,
       only: Boolean(f.partialOnly),
+      ranges: (f.partialRanges || []).map((r) => ({ from: Number(r.from) || 0, to: Number(r.to) || 0, type: r.type, value: Number(r.value) || 0 })),
+      rules: (f.partialRules || []).map((r) => ({ type: r.type, value: Number(r.value) || 0, products: r.products, collections: r.collections })),
     },
   };
+}
+
+/** Problems in the "fee by order value" rows (text values), or ''. A row covers from <= value < to; empty "up to" = and above. */
+export function codFeeRangeError(rows, { noun = 'fee', percentMax = COD_FEE_PERCENT_MAX } = {}) {
+  const list = rows || [];
+  for (const r of list) {
+    if (r.from !== '' && !(Number(r.from) >= 0)) return 'Enter each "From" as 0 or more.';
+    if (r.to !== '' && !(Number(r.to) >= 0)) return 'Enter each "Up to" as 0 or more, or leave it empty for "and above".';
+    if (r.value === '' || !(Number(r.value) >= 0)) return `Enter each range's ${noun} (0 for none).`;
+    if (r.type === 'percent' && Number(r.value) > percentMax) return `A percentage can be at most ${percentMax}%.`;
+    if (Number(r.to) > 0 && Number(r.to) <= (Number(r.from) || 0)) return '"Up to" must be more than "From".';
+  }
+  const sorted = list.map((r) => ({ from: Number(r.from) || 0, to: Number(r.to) || 0 })).sort((a, b) => a.from - b.from);
+  for (let i = 1; i < sorted.length; i += 1) {
+    const prev = sorted[i - 1];
+    if (prev.to === 0 || prev.to > sorted[i].from) return 'Ranges can\'t overlap: each one starts where the one before ends.';
+  }
+  return '';
 }
 
 export function formErrors(f) {
   const e = {};
   const money = (key) => { if (f[key] !== '' && !(Number(f[key]) >= 0)) e[key] = 'Enter an amount of 0 or more.'; };
-  ['codFee', 'codFeePercentFrom', 'shippingFee', 'freeShippingAbove', 'minOrder', 'maxOrder', 'couponMaxDiscount', 'codFeeOwnAmount'].forEach(money);
+  ['codFee', 'codFeePercentFrom', 'shippingFee', 'freeShippingAbove', 'minOrder', 'maxOrder', 'couponMaxDiscount'].forEach(money);
   if (f.codFeePercent !== '' && !(Number(f.codFeePercent) >= 0 && Number(f.codFeePercent) <= COD_FEE_PERCENT_MAX)) e.codFeePercent = `Enter 0 to ${COD_FEE_PERCENT_MAX}%, or leave it empty.`;
   if (!e.maxOrder && Number(f.maxOrder) > 0 && Number(f.minOrder) > Number(f.maxOrder)) e.maxOrder = 'Maximum must be more than the minimum.';
   ['partialMinOrder', 'partialMaxOrder', 'fullMinOrder', 'fullMaxOrder'].forEach(money);
@@ -324,7 +357,22 @@ export function formErrors(f) {
   if (f.partialEnabled && f.partialMode === 'fixed' && !(Number(f.partialAmount) >= 1 && Number(f.partialAmount) <= 100000)) e.partialAmount = 'Enter an amount from ₹1 to ₹1,00,000.';
   if (f.partialEnabled && f.partialMode === 'percent' && !(Number(f.partialPercent) >= 1 && Number(f.partialPercent) <= 90)) e.partialPercent = 'Enter 1 to 90%.';
   if (!e.partialMaxOrder && Number(f.partialMaxOrder) > 0 && Number(f.partialMinOrder) > Number(f.partialMaxOrder)) e.partialMaxOrder = 'Maximum must be more than the minimum.';
-  if (f.codFeeEnabled && !e.codFee && !(Number(f.codFee) > 0) && !(Number(f.codFeePercent) > 0)) e.codFee = 'Enter the fee amount, or turn the fee off.';
+  const ranges = f.codFeeRanges || [];
+  const rules = f.codFeeRules || [];
+  const rangeError = codFeeRangeError(ranges);
+  if (rangeError) e.codFeeRanges = rangeError;
+  const ruleError = rules.map((r) => (r.fee === '' || !(Number(r.fee) >= 0) ? 'Enter each rule\'s fee (0 or more).' : !r.products.length && !r.collections.length ? 'Choose at least one product or collection for each rule.' : '')).find(Boolean);
+  if (ruleError) e.codFeeRules = ruleError;
+  if (f.partialEnabled) {
+    const pr = codFeeRangeError(f.partialRanges || [], { noun: 'advance', percentMax: 90 });
+    if (pr) e.partialRanges = pr;
+    const bad = (f.partialRules || []).map((r) => (r.value === '' || !(Number(r.value) > 0) ? 'Enter each rule\'s advance (more than 0).' : r.type === 'percent' && Number(r.value) > 90 ? 'A percentage can be at most 90%.' : Number(r.value) > 100000 ? 'The most is ₹1,00,000.' : !r.products.length && !r.collections.length ? 'Choose at least one product or collection for each rule.' : '')).find(Boolean);
+    if (bad) e.partialRules = bad;
+    const bigRow = (f.partialRanges || []).find((r) => r.type !== 'percent' && Number(r.value) > 100000);
+    if (bigRow && !e.partialRanges) e.partialRanges = 'The most is ₹1,00,000.';
+  }
+  const hasFee = Number(f.codFee) > 0 || Number(f.codFeePercent) > 0 || ranges.some((r) => Number(r.value) > 0) || rules.some((r) => Number(r.fee) > 0);
+  if (f.codFeeEnabled && !e.codFee && !hasFee) e.codFee = 'Enter the fee amount, or turn the fee off.';
   if (f.pbBuyNowSelector.trim() && !isValidDrawerSelector(f.pbBuyNowSelector)) e.pbBuyNowSelector = 'That doesn\'t look like a CSS selector, e.g. .product-form__buy-now';
   if (f.product && f.pbShowMode !== 'all' && nonePicked(f.pbShowOn)) e.pbShowOn = 'Choose at least one product or collection.';
   // The Buy it now position is hidden (and unused) while payment options are on.

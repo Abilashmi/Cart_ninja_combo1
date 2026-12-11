@@ -339,6 +339,25 @@ s = await state(page);
 check('no verified prepaid: no "Save", no banner, Buy it now untouched', !/Save/.test(s.online.text) && !s.banner && s.nativeText === 'Buy it now', JSON.stringify({ t: s.online.text, b: s.banner, n: s.nativeText }));
 await page.close();
 
+/* ── 11a. fixed amount prepaid: ₹100 off the ₹1,100 product ───────────────── */
+config = { ...COD, productPayment: { ...PAYMENT, prepaid: { ...PREPAID, type: 'fixed', amount: 100, percent: 0 } } };
+page = await openPage();
+await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
+await settle(page);
+s = await state(page);
+check('fixed amount: "Save ₹100", ₹1,000 (was ₹1,100), savings ₹100', /Save ₹100/.test(s.online.text) && /1,000/.test(s.online.text) && /1,100/.test(s.online.text) && /save ₹100/.test(s.online.text) && !/%/.test(s.online.text), s.online.text);
+check('fixed amount: the stock banner text reads "₹100 off when you pay online"', s.banner && s.banner.includes('₹100 off when you pay online') && s.banner.includes('Pay online and save ₹100') && !/%/.test(s.banner), s.banner);
+check('fixed amount: Shopify Buy it now relabelled "Buy it now · Save ₹100"', s.nativeText === 'Buy it now · Save ₹100', s.nativeText);
+await page.close();
+// Below the minimum: the "orders above" text names the amount, no discount promised.
+config = { ...COD, productPayment: { ...PAYMENT, prepaid: { ...PREPAID, type: 'fixed', amount: 100, percent: 0, minSubtotal: 5000 } } };
+page = await openPage();
+await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
+await settle(page);
+s = await state(page);
+check('fixed amount below the minimum: no "Save", the banner says what is needed', !/Save/.test(s.online.text) && s.banner && /₹100 off on orders above/.test(s.banner), JSON.stringify({ t: s.online.text, b: s.banner }));
+await page.close();
+
 /* ── 11b. product in a collection left out of the prepaid discount ────────── */
 config = { ...COD, productPayment: { ...PAYMENT, prepaid: { ...PREPAID, excludedCollections: ['77'] } } };
 page = await openPage('?collections=5,77');
@@ -384,6 +403,28 @@ await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
 await settle(page);
 s = await state(page);
 check('own COD fee for another product: this one pays the normal ₹100', /Pay ₹1,100 \+ ₹100 Cash on Delivery Fee/.test(s.cod.text), s.cod.text);
+await page.close();
+
+/* ── 11b4. a fee by collection (the page's collections) and by order value ── */
+config = { ...COD, codFee: 100, codFeeRules: [{ fee: 30, products: [], collections: ['77'] }], productPayment: PAYMENT };
+page = await openPage('?collections=5,77');
+await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
+await settle(page);
+s = await state(page);
+check('fee by collection: a product in it → "+ ₹30", not ₹100', /Pay ₹1,100 \+ ₹30 Cash on Delivery Fee/.test(s.cod.text) || /\+ ₹30 Cash on Delivery Fee/.test(s.cod.text), s.cod.text);
+await page.close();
+page = await openPage('?collections=5');
+await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
+await settle(page);
+s = await state(page);
+check('fee by collection: a product in another collection pays the normal ₹100', /\+ ₹100 Cash on Delivery Fee/.test(s.cod.text), s.cod.text);
+await page.close();
+config = { ...COD, codFee: 100, codFeeRanges: [{ from: 0, to: 1000, type: 'flat', value: 60 }, { from: 1000, to: 0, type: 'percent', value: 2 }], productPayment: PAYMENT };
+page = await openPage();
+await page.locator('.bxpay-card').first().waitFor({ timeout: 5000 });
+await settle(page);
+s = await state(page);
+check('fee by order value: a ₹1,100 product is in the "₹1,000 and above" row → 2% = ₹22', /\+ ₹22 Cash on Delivery Fee/.test(s.cod.text), s.cod.text);
 await page.close();
 
 /* ── 11c. a % COD fee from an order value (₹50 below ₹1,000, 10% from it) ── */

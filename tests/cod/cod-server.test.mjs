@@ -306,6 +306,45 @@ test('quote: products with their own COD fee are charged it (only them), the hig
   assert.equal(none.quote.codFee, 49, 'not picked → the normal fee');
 });
 
+test('quote: COD fee by order value and by product / collection (Shopify says which collections each product is in)', async () => {
+  // Cart: Luna ₹899 + Steel Tumbler ₹899 = ₹1,798. Normal fee ₹49.
+  const ranged = await cod.quoteCod(fakeAdmin(), { settings: settingsOn({ codFeeRanges: [{ from: 0, to: 1000, type: 'flat', value: 70 }, { from: 1000, to: 0, type: 'percent', value: 2 }] }), lines, pincode: '560001', surface: 'drawer' });
+  assert.equal(ranged.quote.codFee, 35.96, 'a ₹1,798 order is in the "₹1,000 and above" row: 2% of it');
+  const cheap = await cod.quoteCod(fakeAdmin(), { settings: settingsOn({ codFeeRanges: [{ from: 0, to: 2000, type: 'flat', value: 0 }] }), lines, pincode: '560001', surface: 'drawer' });
+  assert.equal(cheap.quote.codFee, 0, 'a ₹0 row = free COD');
+  const COLS = {
+    'gid://shopify/ProductVariant/11': { price: 899, title: 'Luna', tags: [], product: 'gid://shopify/Product/1', collections: ['gid://shopify/Collection/31'] },
+    'gid://shopify/ProductVariant/12': { price: 899, title: 'Steel Tumbler', tags: [], product: 'gid://shopify/Product/2', collections: ['gid://shopify/Collection/31'] },
+  };
+  const rule = (fee, collections, products = []) => settingsOn({ codFeeRules: [{ fee, products, collections }] });
+  const admin = fakeAdmin({ variants: COLS });
+  const byCollection = await cod.quoteCod(admin, { settings: rule(120, [{ id: 'gid://shopify/Collection/31', title: 'Fragile' }]), lines, pincode: '560001', surface: 'drawer' });
+  assert.equal(byCollection.quote.codFee, 120, 'every product is in the collection → its fee');
+  assert.equal(admin.calls.find((c) => c.op === 'CodVariants').variables.c0, 'gid://shopify/Collection/31', 'Shopify is asked about the rule\'s collection');
+  const one = await cod.quoteCod(fakeAdmin({ variants: COLS }), { settings: rule(10, [{ id: 'gid://shopify/Collection/31' }], []), lines, pincode: '560001', surface: 'drawer' });
+  assert.equal(one.quote.codFee, 10, 'cheaper than the normal fee, only them → ₹10');
+  const other = await cod.quoteCod(fakeAdmin({ variants: COLS }), { settings: rule(120, [{ id: 'gid://shopify/Collection/32' }]), lines, pincode: '560001', surface: 'drawer' });
+  assert.equal(other.quote.codFee, 49, 'a collection the products are not in → the normal fee');
+  const off = await cod.quoteCod(fakeAdmin({ variants: COLS }), { settings: { ...rule(120, [{ id: 'gid://shopify/Collection/31' }]), codFeeEnabled: false }, lines, pincode: '560001', surface: 'drawer' });
+  assert.equal(off.quote.codFee, 0, 'fee switch off → nothing');
+});
+
+test('quote: Partial COD advance by product sends the order\'s products with their collections', async () => {
+  const COLS = {
+    'gid://shopify/ProductVariant/11': { price: 899, title: 'Luna', tags: [], product: 'gid://shopify/Product/1', collections: ['gid://shopify/Collection/31'] },
+    'gid://shopify/ProductVariant/12': { price: 899, title: 'Steel Tumbler', tags: [], product: 'gid://shopify/Product/2', collections: [] },
+  };
+  const partialCod = { enabled: true, mode: 'fixed', amount: 50, rules: [{ type: 'fixed', value: 300, products: [], collections: [{ id: 'gid://shopify/Collection/31', title: 'Fragile' }] }] };
+  const admin = fakeAdmin({ variants: COLS });
+  const { quote } = await cod.quoteCod(admin, { settings: settingsOn({ partialCod }), lines, pincode: '560001', surface: 'drawer' });
+  assert.deepEqual(quote.partialProducts, [{ id: '1', collections: ['31'] }, { id: '2', collections: [] }]);
+  assert.equal(admin.calls.find((c) => c.op === 'CodVariants').variables.c0, 'gid://shopify/Collection/31', 'Shopify is asked about the rule\'s collection');
+  const { partialCodSplit } = await import('../../app/utils/partial-cod.shared.js');
+  assert.deepEqual(partialCodSplit(settingsOn({ partialCod }).partialCod, quote.total, 0, quote.partialProducts)?.advance, 300, 'the advance follows the collection rule');
+  const plain = await cod.quoteCod(fakeAdmin({ variants: COLS }), { settings: settingsOn({ partialCod: { enabled: true, mode: 'fixed', amount: 50 } }), lines, pincode: '560001', surface: 'drawer' });
+  assert.equal('partialProducts' in plain.quote, false, 'nothing extra without rules');
+});
+
 test('quote: unlisted products only when the merchant allows them (all, or picked products / collections)', async () => {
   const UNLISTED = {
     'gid://shopify/ProductVariant/11': { price: 899, title: 'Secret Blend', tags: [], status: 'UNLISTED', product: 'gid://shopify/Product/5', collections: ['gid://shopify/Collection/9'] },
@@ -923,11 +962,28 @@ test('storefront config: drawer placement, button style, fee switch / title / vi
   await cod.saveCodSettings(SHOP, { codFeeProducts: { fee: 25, products: [{ id: 'gid://shopify/Product/77', title: 'Luna' }] } });
   ({ json } = await storefront(`action=config&shop=${SHOP}`));
   assert.deepEqual(json.codFeeProducts, { fee: 25, products: ['77'] }, 'products with their own fee: numeric ids for brix_cod.js');
+  assert.deepEqual(json.codFeeRanges, []);
+  assert.deepEqual(json.codFeeRules, []);
+  await cod.saveCodSettings(SHOP, {
+    codFeeRanges: [{ from: 500, to: 0, type: 'percent', value: 3 }, { from: 0, to: 500, type: 'flat', value: 60 }],
+    codFeeRules: [{ fee: 90, products: [{ id: 'gid://shopify/Product/78', title: 'Vase' }], collections: [{ id: 'gid://shopify/Collection/31', title: 'Fragile' }] }],
+  });
+  ({ json } = await storefront(`action=config&shop=${SHOP}`));
+  assert.deepEqual(json.codFeeRanges, [{ from: 0, to: 500, type: 'flat', value: 60 }, { from: 500, to: 0, type: 'percent', value: 3 }], 'fee by order value, sorted');
+  assert.deepEqual(json.codFeeRules, [{ fee: 90, products: ['78'], collections: ['31'] }], 'fee by product: numeric ids for brix_cod.js');
+  await cod.saveCodSettings(SHOP, {
+    partialCod: { enabled: true, mode: 'fixed', amount: 60, ranges: [{ from: 1000, to: 0, type: 'percent', value: 10 }, { from: 0, to: 1000, type: 'fixed', value: 40 }], rules: [{ type: 'percent', value: 25, products: [{ id: 'gid://shopify/Product/78', title: 'Vase' }], collections: [{ id: 'gid://shopify/Collection/31', title: 'Fragile' }] }] },
+  });
+  ({ json } = await storefront(`action=config&shop=${SHOP}`));
+  assert.deepEqual(json.partialCod.ranges, [{ from: 0, to: 1000, type: 'fixed', value: 40 }, { from: 1000, to: 0, type: 'percent', value: 10 }], 'advance by order total, sorted');
+  assert.deepEqual(json.partialCod.rules, [{ type: 'percent', value: 25, products: ['78'], collections: ['31'] }], 'advance by product: numeric ids');
+  await cod.saveCodSettings(SHOP, { partialCod: { enabled: false } });
 
   await cod.saveCodSettings(SHOP, { codFeeEnabled: false });
   ({ json } = await storefront(`action=config&shop=${SHOP}`));
   assert.equal(json.codFee, 0, 'fee switched off: nothing is charged or shown');
   assert.equal(json.codFeeProducts, null, 'fee switched off: no product fees either');
+  assert.deepEqual([json.codFeeRanges, json.codFeeRules], [[], []], 'fee switched off: no range or rule fees either');
   const stored = JSON.parse((await sql('SELECT settings_json FROM cod_settings WHERE shop = ?', [SHOP]))[0].settings_json);
   assert.equal(stored.codFee, 40, 'the amount is kept for when it is turned back on');
 

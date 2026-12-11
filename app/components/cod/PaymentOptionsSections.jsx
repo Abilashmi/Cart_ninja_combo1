@@ -273,21 +273,52 @@ export function PrepaidSection({ form, setPP, errors, currencyCode, status, dirt
                 : 'Off: BRIX only shows the prepaid price (product page, the cart\'s Pay now). Use this when your checkout gives the discount itself, e.g. Shiprocket\'s own prepaid offer.'}
             />
           )}
+          {p.enabled && p.createDiscount !== false && (
+            <Checkbox
+              label="Combine with other discounts"
+              checked={p.stackWithDiscounts === true}
+              onChange={setPP(['prepaid', 'stackWithDiscounts'])}
+              helpText={p.stackWithDiscounts === true
+                ? 'Shoppers get this on top of your other automatic discounts and codes. In Shopify \u2192 Discounts, open each of those and tick "Order discounts" under Combinations, or Shopify still keeps only one.'
+                : 'Off: when another order discount (automatic or code) applies, Shopify gives the shopper only the bigger of the two.'}
+            />
+          )}
           {p.enabled && (
             <>
+              <Select
+                label="Discount type"
+                options={[{ label: 'Percentage off', value: 'percent' }, { label: 'Fixed amount off', value: 'fixed' }]}
+                value={p.type === 'fixed' ? 'fixed' : 'percent'}
+                onChange={setPP(['prepaid', 'type'])}
+                helpText={p.type === 'fixed' ? 'A set amount off the whole order, never more than the order comes to.' : 'A percentage of the order.'}
+              />
               <FormLayout.Group>
-                <TextField
-                  label="Discount"
-                  type="number"
-                  min={PREPAID_PERCENT_MIN}
-                  max={PREPAID_PERCENT_MAX}
-                  suffix="%"
-                  value={p.percent}
-                  onChange={setPP(['prepaid', 'percent'])}
-                  error={errors.ppPercent}
-                  helpText={`${PREPAID_PERCENT_MIN} to ${PREPAID_PERCENT_MAX}%`}
-                  autoComplete="off"
-                />
+                {p.type === 'fixed' ? (
+                  <TextField
+                    label="Discount amount"
+                    type="number"
+                    min={0}
+                    prefix={currencyCode}
+                    value={p.amount}
+                    onChange={setPP(['prepaid', 'amount'])}
+                    error={errors.ppAmount}
+                    helpText="Off each online order, in your store currency."
+                    autoComplete="off"
+                  />
+                ) : (
+                  <TextField
+                    label="Discount"
+                    type="number"
+                    min={PREPAID_PERCENT_MIN}
+                    max={PREPAID_PERCENT_MAX}
+                    suffix="%"
+                    value={p.percent}
+                    onChange={setPP(['prepaid', 'percent'])}
+                    error={errors.ppPercent}
+                    helpText={`${PREPAID_PERCENT_MIN} to ${PREPAID_PERCENT_MAX}%`}
+                    autoComplete="off"
+                  />
+                )}
                 <TextField
                   label="Minimum order"
                   type="number"
@@ -300,23 +331,25 @@ export function PrepaidSection({ form, setPP, errors, currencyCode, status, dirt
                   helpText="The order subtotal at checkout."
                   autoComplete="off"
                 />
-                <TextField
-                  label="Maximum discount"
-                  type="number"
-                  min={0}
-                  prefix={currencyCode}
-                  value={p.maxDiscount}
-                  onChange={setPP(['prepaid', 'maxDiscount'])}
-                  error={errors.ppMaxDiscount}
-                  placeholder="No limit"
-                  helpText={`The most it takes off one order, e.g. ${p.percent || 10}% off up to 200.`}
-                  autoComplete="off"
-                />
+                {p.type !== 'fixed' && (
+                  <TextField
+                    label="Maximum discount"
+                    type="number"
+                    min={0}
+                    prefix={currencyCode}
+                    value={p.maxDiscount}
+                    onChange={setPP(['prepaid', 'maxDiscount'])}
+                    error={errors.ppMaxDiscount}
+                    placeholder="No limit"
+                    helpText={`The most it takes off one order, e.g. ${p.percent || 10}% off up to 200.`}
+                    autoComplete="off"
+                  />
+                )}
               </FormLayout.Group>
               <TextField label="Discount title" value={p.title} onChange={setPP(['prepaid', 'title'])} maxLength={PAY_TEXT_LIMITS.title} error={errors.ppTitle} helpText="Its name in Shopify checkout and on the order." autoComplete="off" />
               <ExcludedProducts value={p.excludedProducts} onChange={setPP(['prepaid', 'excludedProducts'])} />
               <ExcludedCollections value={p.excludedCollections} onChange={setPP(['prepaid', 'excludedCollections'])} />
-              <Checkbox label={'Show a "Save X%" badge'} checked={p.showBadge} onChange={setPP(['prepaid', 'showBadge'])} helpText="On the Pay Online card and its Buy button." />
+              <Checkbox label={p.type === 'fixed' ? 'Show a "Save ₹X" badge' : 'Show a "Save X%" badge'} checked={p.showBadge} onChange={setPP(['prepaid', 'showBadge'])} helpText="On the Pay Online card and its Buy button." />
               <Checkbox label="Show the exact savings amount" checked={p.showSavingsAmount} onChange={setPP(['prepaid', 'showSavingsAmount'])} helpText={'"(save ₹110)" next to the online price.'} />
             </>
           )}

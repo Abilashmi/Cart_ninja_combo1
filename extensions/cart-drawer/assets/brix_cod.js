@@ -153,16 +153,35 @@
   // Partial COD: { advance, balance } for an order total, or null when it isn't on
   // offer (mirrors partialCodSplit in app/utils/partial-cod.shared.js; the app
   // server works out the real amounts again). `q` = the quote: its shipping +
-  // COD fee are the advance in `charges` mode.
+  // COD fee are the advance in `charges` mode; its partialProducts (numeric ids
+  // + collections, from the server) or `q.ids` feed the advance by product.
+  // The order-total row (p.ranges) replaces the mode's advance; a product in a
+  // rule (p.rules) asks for at least that rule's: the highest wins.
   function partialSplit(cfg, q) {
     var p = cfg && cfg.partialCod;
     var t = Number(q && q.total);
     if (!p || !isFinite(t) || t <= 0) return null;
     if (Number(p.minOrder) > 0 && t < Number(p.minOrder)) return null;
     if (Number(p.maxOrder) > 0 && t > Number(p.maxOrder)) return null;
-    var raw = p.mode === 'percent' ? (t * Number(p.percent)) / 100
-      : p.mode === 'charges' ? (Number(q.shipping) || 0) + (Number(q.codFee) || 0)
-        : Number(p.amount);
+    var row = null;
+    (p.ranges || []).forEach(function (r) {
+      if (!row && t >= Number(r.from) && !(Number(r.to) > 0 && t >= Number(r.to))) row = r;
+    });
+    var base = row ? (row.type === 'percent' ? (t * Number(row.value)) / 100 : Number(row.value))
+      : p.mode === 'percent' ? (t * Number(p.percent)) / 100
+        : p.mode === 'charges' ? (Number(q.shipping) || 0) + (Number(q.codFee) || 0)
+          : Number(p.amount);
+    var raw = isFinite(base) ? base : 0;
+    var items = ((q && (q.partialProducts || q.ids)) || []).map(function (x) {
+      return x && typeof x === 'object' ? { id: String(x.id || ''), collections: (x.collections || []).map(String) } : { id: String(x || ''), collections: [] };
+    });
+    (p.rules || []).forEach(function (rule) {
+      var hit = items.some(function (it) {
+        return (it.id && (rule.products || []).map(String).indexOf(it.id) !== -1)
+          || (rule.collections || []).some(function (c) { return it.collections.indexOf(String(c)) !== -1; });
+      });
+      if (hit) raw = Math.max(raw, rule.type === 'percent' ? (t * Number(rule.value)) / 100 : Number(rule.value));
+    });
     if (!isFinite(raw) || raw <= 0) return null;
     var advance = Math.max(1, Math.ceil(raw - 1e-9));
     if (advance >= t) return null;
@@ -239,42 +258,71 @@
   // with COD fee `fee`, plus the flat shipping; where part payment isn't
   // offered, the whole amount to pay on delivery. Mirrors
   // partial-cod.shared.js partialCodTagAmount.
-  function partialTagAmount(cfg, price, fee) {
+  function partialTagAmount(cfg, price, fee, products) {
     var p = Number(price);
     if (price == null || !isFinite(p)) return null;
     var c = cfg || configValue || {};
     var f = Number(fee) || 0;
     var ship = Number(c.shippingFee) > 0 && !(Number(c.freeShippingAbove) > 0 && p >= Number(c.freeShippingAbove)) ? Number(c.shippingFee) : 0;
     var total = Math.round((p + f + ship) * 100) / 100;
-    var split = partialSplit(c, { total: total, shipping: ship, codFee: f });
+    var split = partialSplit(c, { total: total, shipping: ship, codFee: f, ids: products });
     return split ? split.advance : total;
   }
   // Adds {partial_cod_amount} to a set of tag values that has {cod_price}.
-  function withPartialTag(values, cfg) {
+  function withPartialTag(values, cfg, products) {
     if (values && values.cod_price != null && isFinite(Number(values.cod_price))) {
       var fee = Number(values.cod_fee) || 0;
-      values.partial_cod_amount = partialTagAmount(cfg, Math.round((Number(values.cod_price) - fee) * 100) / 100, fee);
+      values.partial_cod_amount = partialTagAmount(cfg, Math.round((Number(values.cod_price) - fee) * 100) / 100, fee, products);
     }
     return values;
   }
   // The COD fee for an order of `price` (cod.shared.js codFeeOf, same
-  // rounding): codFeePercent % of it from codFeePercentFrom on, else the
-  // fixed codFee (also when the price isn't known yet).
-  // `ids`: the order's product ids (numeric), when known: products with
-  // their own fee (cfg.codFeeProducts) only = that fee, mixed with others =
-  // the higher one. Mirrors cod.shared.js codFeeOf / codProductFee.
+  // rounding): the order-value row it falls in (cfg.codFeeRanges: flat or a %
+  // of it, from <= price < to, to 0 = and above); else codFeePercent % of it
+  // from codFeePercentFrom on, else the fixed codFee (also when the price
+  // isn't known yet).
+  // `ids`: the order's products, when known: numeric ids or { id, collections }.
+  // Products in a fee rule (cfg.codFeeRules, plus the older cfg.codFeeProducts
+  // group) pay that rule's fee: an order of only them the highest of their
+  // fees, mixed with others the higher of that and the normal fee. Collections
+  // count only where known (product pages; the cart's lines carry none).
+  // Mirrors cod.shared.js codFeeOf / codProductFee.
   function codFeeFor(cfg, price, ids) {
     var fixed = cfg && cfg.codFee > 0 ? Number(cfg.codFee) : 0;
     var pct = cfg && cfg.codFeePercent > 0 ? Number(cfg.codFeePercent) : 0;
     var value = Number(price);
-    var normal = !pct || price == null || !isFinite(value) || value < (Number(cfg.codFeePercentFrom) || 0) ? fixed : Math.round(value * pct) / 100;
+    var known = price != null && isFinite(value);
+    var row = null;
+    if (known && cfg && cfg.codFeeRanges) {
+      for (var i = 0; i < cfg.codFeeRanges.length && !row; i++) {
+        var r = cfg.codFeeRanges[i];
+        if (value >= Number(r.from) && !(Number(r.to) > 0 && value >= Number(r.to))) row = r;
+      }
+    }
+    var normal = row
+      ? (row.type === 'percent' ? Math.round(value * Number(row.value)) / 100 : Number(row.value) || 0)
+      : !pct || !known || value < (Number(cfg.codFeePercentFrom) || 0) ? fixed : Math.round(value * pct) / 100;
+    var rules = cfg && Array.isArray(cfg.codFeeRules) ? cfg.codFeeRules.slice() : [];
     var own = cfg && cfg.codFeeProducts;
-    var picked = own && Array.isArray(own.products) ? own.products.map(String) : [];
-    var list = (ids || []).map(String).filter(Boolean);
-    var hit = function (id) { return picked.indexOf(id) !== -1; };
-    if (!picked.length || !list.some(hit)) return normal;
-    var fee = Number(own.fee) > 0 ? Math.round(Number(own.fee) * 100) / 100 : 0;
-    return list.every(hit) ? fee : Math.max(normal, fee);
+    if (own && Array.isArray(own.products) && own.products.length) rules.push({ fee: own.fee, products: own.products, collections: [] });
+    var list = (ids || []).map(function (p) { return p && typeof p === 'object' ? { id: String(p.id || ''), collections: (p.collections || []).map(String) } : { id: String(p || ''), collections: [] }; })
+      .filter(function (p) { return p.id; });
+    if (!rules.length || !list.length) return normal;
+    var matched = 0;
+    var top = 0;
+    list.forEach(function (p) {
+      var hit = false;
+      rules.forEach(function (rule) {
+        var byId = (rule.products || []).map(String).indexOf(p.id) !== -1;
+        var byCol = (rule.collections || []).some(function (c) { return p.collections.indexOf(String(c)) !== -1; });
+        if (!byId && !byCol) return;
+        hit = true;
+        top = Math.max(top, Number(rule.fee) > 0 ? Math.round(Number(rule.fee) * 100) / 100 : 0);
+      });
+      if (hit) matched += 1;
+    });
+    if (!matched) return normal;
+    return matched === list.length ? top : Math.max(normal, top);
   }
   // The cart's product ids (numeric), for codFeeFor.
   function cartProductIds(cart) {
@@ -283,14 +331,18 @@
   // The merchant's COD button texts; left at the English default = the shopper's language.
   function drawerText(cfg) { return bxText(cfg.buttons && cfg.buttons.drawerText, 'storefront.cod.button', 'Cash on Delivery'); }
   function productText(cfg) { return bxText(cfg.buttons && cfg.buttons.productText, 'storefront.cod.product_button', 'Buy with Cash on Delivery'); }
-  function hasCodFee(cfg) { return Boolean(cfg && (cfg.codFee > 0 || cfg.codFeePercent > 0 || (cfg.codFeeProducts && cfg.codFeeProducts.fee > 0))); }
+  function hasCodFee(cfg) {
+    return Boolean(cfg && (cfg.codFee > 0 || cfg.codFeePercent > 0 || (cfg.codFeeProducts && cfg.codFeeProducts.fee > 0)
+      || (cfg.codFeeRanges && cfg.codFeeRanges.some(function (r) { return Number(r.value) > 0; }))
+      || (cfg.codFeeRules && cfg.codFeeRules.some(function (r) { return Number(r.fee) > 0; }))));
+  }
 
   // A COD button's text for this price (null = not known yet).
   function codLabel(cfg, text, price, ids) {
     if (!hasPriceTags(text)) return text;
     var fee = codFeeFor(cfg, price, ids);
     var values = price == null || !isFinite(Number(price)) ? { cod_fee: fee }
-      : withPartialTag({ price: Number(price), cod_fee: fee, cod_price: Math.round((Number(price) + fee) * 100) / 100 }, cfg);
+      : withPartialTag({ price: Number(price), cod_fee: fee, cod_price: Math.round((Number(price) + fee) * 100) / 100 }, cfg, ids);
     return priceTags(text, values, shopperMoney());
   }
 
@@ -2500,6 +2552,8 @@
       return p._brixReward === 'true' || p._brixReward === true || p._brix_combo_id ? sum : sum + (Number(it.final_line_price) || 0);
     }, 0) / 100;
     if (!(base > 0) || (pre.minSubtotal > 0 && base < pre.minSubtotal)) return 0;
+    // A fixed offer: that amount, never more than the lines (no cap applies).
+    if (pre.type === 'fixed') return Math.min(Number(pre.amount) || 0, base);
     var saving = Math.round(base * Number(pre.percent)) / 100;
     if (pre.maxDiscount > 0 && saving > pre.maxDiscount) saving = pre.maxDiscount;
     return saving;
@@ -2530,7 +2584,7 @@
       cod_price: cfg ? Math.round((codBase + fee) * 100) / 100 : null,
       ready: configValue !== undefined,
       codText: Boolean(cfg && cfg.drawerCheckoutText && cfg.surfaces && cfg.surfaces.drawer !== false),
-    }, cfg);
+    }, cfg, cartProductIds(cart));
   }
 
   // The BRIX prepaid discount (product page payment options) is a Shopify
@@ -2543,7 +2597,9 @@
     if (!pre || !cart) return 0;
     var title = pre.title || 'Prepaid discount';
     return (cart.cart_level_discount_applications || []).reduce(function (sum, d) {
-      var mine = d.title === title || (!pre.title && d.value_type === 'percentage' && Number(d.value) === Number(pre.percent));
+      var mine = d.title === title || (!pre.title && (pre.type === 'fixed'
+        ? d.value_type === 'fixed_amount' && Number(d.value) === Number(pre.amount)
+        : d.value_type === 'percentage' && Number(d.value) === Number(pre.percent)));
       return mine ? sum + (Number(d.total_allocated_amount) || 0) : sum;
     }, 0) / 100;
   }
@@ -2931,7 +2987,7 @@
     var price = state ? cartPrice(state) : null;
     var cod = state ? codPrice(state) : null;
     var fee = codFeeFor(cfg, cod, state && state.ids);
-    var values = price == null ? {} : withPartialTag({ price: price, prepaid_price: price, saving: state.saving > 0 ? state.saving : null, cod_fee: fee, cod_price: Math.round((cod + fee) * 100) / 100 }, cfg);
+    var values = price == null ? {} : withPartialTag({ price: price, prepaid_price: price, saving: state.saving > 0 ? state.saving : null, cod_fee: fee, cod_price: Math.round((cod + fee) * 100) / 100 }, cfg, state && state.ids);
     return hasPriceTags(text) ? priceTags(text, values, shopperMoney()) : text;
   }
 
@@ -3365,7 +3421,7 @@
     var targets = hosts.map(textTarget).filter(Boolean);
     if (!targets.length) return;
     var price = packPrice != null ? packPrice : productPrice(form, info);
-    var fee = codFeeFor(cfg, price, info && info.id ? [info.id] : null);
+    var fee = codFeeFor(cfg, price, info && info.id ? [{ id: info.id, collections: PRODUCT_COLLECTIONS }] : null);
     var online = price;
     var pre = paymentValue && paymentValue.prepaid;
     if (pre && price != null && !Pay.prepaidExcludedHere(pre, info && info.id)) {
@@ -3373,7 +3429,7 @@
       var pr = Pay.pricing(price, 1, pre, 0, Boolean(pre.currency && pre.currency === active));
       if (pr.qualifies) online = pr.online;
     }
-    var values = price == null ? {} : withPartialTag({ price: price, prepaid_price: online, saving: price - online > 0 ? Math.round((price - online) * 100) / 100 : null, cod_fee: fee, cod_price: Math.round((price + fee) * 100) / 100 }, cfg);
+    var values = price == null ? {} : withPartialTag({ price: price, prepaid_price: online, saving: price - online > 0 ? Math.round((price - online) * 100) / 100 : null, cod_fee: fee, cod_price: Math.round((price + fee) * 100) / 100 }, cfg, info && info.id ? [{ id: info.id, collections: PRODUCT_COLLECTIONS }] : null);
     var next = hasPriceTags(text) ? priceTags(text, values, shopperMoney()) : text;
     targets.forEach(function (btn) { setButtonText(btn, next); });
   }
@@ -3491,7 +3547,7 @@
     var QUANTITY = 'quantity-input, .product-form__quantity, .quantity-selector, [data-quantity-selector], .product__quantity';
     // ASCII-only source (the script may be served without a charset): U+00B7 is " · ".
     var DOT = String.fromCharCode(0xb7);
-    var SAVE_SUFFIX = new RegExp('\\s*' + DOT + '\\s*Save\\s+[\\d.,]+\\s*%\\s*$', 'i');
+    var SAVE_SUFFIX = new RegExp('\\s*' + DOT + '\\s*Save\\s+[^\\d\\s]*\\s?[\\d.,]+\\s*%?\\s*$', 'i');
     var st = null; // the one product page's state
     var seq = 0;
 
@@ -3501,15 +3557,18 @@
     function pricing(unitPrice, quantity, prepaid, codFee, currencyMatches) {
       var qty = Math.max(1, Math.floor(Number(quantity)) || 1);
       var subtotal = round2((Number(unitPrice) || 0) * qty);
-      var percent = prepaid && Number(prepaid.percent) >= 1 && Number(prepaid.percent) <= 50 ? round2(prepaid.percent) : null;
+      var fixed = Boolean(prepaid) && prepaid.type === 'fixed';
+      var amount = fixed && Number(prepaid.amount) > 0 && Number(prepaid.amount) <= 1000000 ? round2(prepaid.amount) : null;
+      var percent = prepaid && !fixed && Number(prepaid.percent) >= 1 && Number(prepaid.percent) <= 50 ? round2(prepaid.percent) : null;
+      var offered = fixed ? amount !== null : Boolean(percent);
       var min = prepaid ? Number(prepaid.minSubtotal) || 0 : 0;
-      var cap = prepaid ? Number(prepaid.maxDiscount) || 0 : 0;
-      var minMet = (min > 0 || cap > 0) && !currencyMatches ? false : min > 0 ? subtotal >= min : true;
-      var qualifies = Boolean(percent) && subtotal > 0 && minMet;
-      var full = qualifies ? round2(subtotal * percent / 100) : 0;
+      var cap = prepaid && !fixed ? Number(prepaid.maxDiscount) || 0 : 0;
+      var minMet = (min > 0 || cap > 0 || fixed) && !currencyMatches ? false : min > 0 ? subtotal >= min : true;
+      var qualifies = offered && subtotal > 0 && minMet;
+      var full = qualifies ? (fixed ? Math.min(amount, subtotal) : round2(subtotal * percent / 100)) : 0;
       var savings = cap > 0 ? Math.min(full, round2(cap)) : full;
       return {
-        subtotal: subtotal, percent: percent, qualifies: qualifies, minMissing: Boolean(percent) && min > 0 && !minMet,
+        subtotal: subtotal, percent: percent, fixedAmount: fixed ? amount : null, qualifies: qualifies, minMissing: offered && min > 0 && !minMet,
         savings: savings, online: round2(subtotal - savings), cod: subtotal, codFee: round2(codFee), codTotal: round2(subtotal + (Number(codFee) || 0)),
       };
     }
@@ -3517,9 +3576,12 @@
     // Mirrors fillPaymentText.
     function fill(template, vars) {
       var pct = vars.percent != null ? String(Number(vars.percent)) : '';
+      var word = vars.discount ? String(vars.discount) : (pct ? pct + '%' : '');
+      var fixedWord = vars.percent == null && word !== '';
       return String(template || '')
-        .replace(/\{percent\}/g, pct)
-        .replace(/\{amount\}/g, vars.amount ? vars.amount : pct + '%')
+        .replace(fixedWord ? /\{percent\}%?/g : /\{percent\}/g, fixedWord ? word : pct)
+        .replace(/\{discount\}/g, word)
+        .replace(/\{amount\}/g, vars.amount ? vars.amount : word)
         .replace(/\{min\}/g, vars.min || '')
         .replace(/\{price\}/g, vars.price || '')
         .replace(/\s+/g, ' ')
@@ -3533,11 +3595,23 @@
       var b = String(bxText(base, 'storefront.cod.buy_it_now', 'Buy it now')).trim();
       if (hasPriceTags(b)) {
         var values = pr && pr.subtotal != null
-          ? withPartialTag({ price: pr.subtotal, prepaid_price: pr.online, saving: pr.savings > 0 ? pr.savings : null, cod_fee: pr.codFee, cod_price: pr.codTotal })
+          ? withPartialTag({ price: pr.subtotal, prepaid_price: pr.online, saving: pr.savings > 0 ? pr.savings : null, cod_fee: pr.codFee, cod_price: pr.codTotal }, undefined, st && st.info && st.info.id ? [{ id: st.info.id, collections: PRODUCT_COLLECTIONS }] : null)
           : {};
         return priceTags(b, values, st ? st.fmt : shopperMoney());
       }
-      return pr && pr.qualifies && prepaid && prepaid.showBadge ? b + ' ' + DOT + ' ' + bxT('storefront.cod.save_percent', 'Save {percent}%', { percent: Number(pr.percent) }) : b;
+      return pr && pr.qualifies && prepaid && prepaid.showBadge ? b + ' ' + DOT + ' ' + saveBadge(pr) : b;
+    }
+
+    // Analytics fields of the offer: its percentage, or the fixed amount.
+    function prepaidTrack(pr) {
+      return pr.fixedAmount != null ? { amount: Number(pr.fixedAmount) } : { percent: Number(pr.percent) };
+    }
+
+    // "Save 10%", or "Save ₹100" for a fixed offer.
+    function saveBadge(pr) {
+      return pr.fixedAmount != null
+        ? bxT('storefront.cod.save_amount', 'Save {amount}', { amount: (st ? st.fmt : shopperMoney())(pr.fixedAmount) })
+        : bxT('storefront.cod.save_percent', 'Save {percent}%', { percent: Number(pr.percent) });
     }
 
     function hex(value, fallback) { return HEX.test(value || '') ? value : fallback; }
@@ -3754,11 +3828,11 @@
       var unit = priceOf(sel.variantId);
       var prepaid = pp.online.enabled && !prepaidExcludedHere(pp.prepaid, st.info && st.info.id) ? pp.prepaid : null;
       var active = (window.Shopify && window.Shopify.currency && window.Shopify.currency.active) || CURRENCY;
-      var codFee = codFeeFor(st.cfg, unit != null ? Math.round(unit * sel.quantity * 100) / 100 : null, st.info && st.info.id ? [st.info.id] : null);
+      var codFee = codFeeFor(st.cfg, unit != null ? Math.round(unit * sel.quantity * 100) / 100 : null, st.info && st.info.id ? [{ id: st.info.id, collections: PRODUCT_COLLECTIONS }] : null);
       var pr = unit != null
         ? pricing(unit, sel.quantity, prepaid, codFee, Boolean(prepaid && prepaid.currency && prepaid.currency === active))
         // Price unknown: promise the percentage only when there's no minimum to check.
-        : { subtotal: null, percent: prepaid ? prepaid.percent : null, qualifies: Boolean(prepaid && !(prepaid.minSubtotal > 0)), minMissing: false, savings: 0, online: null, cod: null, codFee: codFee, codTotal: null };
+        : { subtotal: null, percent: prepaid && prepaid.type !== 'fixed' ? prepaid.percent : null, fixedAmount: prepaid && prepaid.type === 'fixed' ? Number(prepaid.amount) : null, qualifies: Boolean(prepaid && !(prepaid.minSubtotal > 0)), minMissing: false, savings: 0, online: null, cod: null, codFee: codFee, codTotal: null };
       var cod = codState(pr.subtotal);
       var shown = { online: Boolean(pp.online.enabled), cod: cod.shown };
       var method = st.method;
@@ -3772,7 +3846,7 @@
       var p = v.prepaid;
       if (!p || !st.pp.layout.showBanner) return null;
       // The minimum is in the shop currency (what the discount Function compares).
-      var vars = { percent: v.pr.percent, amount: v.pr.savings > 0 ? st.fmt(v.pr.savings) : '', min: shortMoney(p.currency || CURRENCY)(p.minSubtotal), price: v.pr.online != null ? st.fmt(v.pr.online) : '' };
+      var vars = { percent: v.pr.percent, discount: v.pr.fixedAmount != null ? st.fmt(v.pr.fixedAmount) : '', amount: v.pr.savings > 0 ? st.fmt(v.pr.savings) : '', min: shortMoney(p.currency || CURRENCY)(p.minSubtotal), price: v.pr.online != null ? st.fmt(v.pr.online) : '' };
       // Texts left at BRIX's English default show in the shopper's language ('' = none).
       if (v.pr.qualifies) {
         var title = p.offerTitle ? fill(bxText(p.offerTitle, 'storefront.pay.offer_title', '{percent}% off when you pay online', vars), vars) : '';
@@ -3802,7 +3876,7 @@
       var rest = '';
       var sr = '';
       if (isOnline) {
-        if (v.pr.qualifies && v.prepaid && v.prepaid.showBadge) top += '<span class="bxpay-badge">' + esc(bxT('storefront.cod.save_percent', 'Save {percent}%', { percent: Number(v.pr.percent) })) + '</span>';
+        if (v.pr.qualifies && v.prepaid && v.prepaid.showBadge) top += '<span class="bxpay-badge">' + esc(saveBadge(v.pr)) + '</span>';
         if (description) rest += '<span class="bxpay-d">' + esc(description) + '</span>';
         if (line && pp.layout.bannerPlacement === 'in_online_card') rest += '<span class="bxpay-o">' + esc(line.title) + '</span>';
         if (v.pr.online != null) {
@@ -3937,7 +4011,7 @@
         }
         if (!st.offerViewed && v.pr.qualifies && v.shown.online) {
           st.offerViewed = true;
-          track('brix_prepaid_offer_viewed', { percent: Number(v.pr.percent) });
+          track('brix_prepaid_offer_viewed', prepaidTrack(v.pr));
         }
       }
       st.last = v;
@@ -3984,7 +4058,7 @@
         var sel = selection();
         if (!/^\d+$/.test(sel.variantId) || (cod && cod.disabled) || (online && online.disabled)) return;
         if (online) {
-          if (v && v.pr.qualifies) track('brix_prepaid_offer_clicked', { percent: Number(v.pr.percent) });
+          if (v && v.pr.qualifies) track('brix_prepaid_offer_clicked', prepaidTrack(v.pr));
           // Buy now: a checkout with just this item, where Shopify applies the
           // prepaid discount (Shiprocket shops: Shiprocket with a code for it).
           payOnlineItems([sel], { prepaid: Boolean(v && v.pr.qualifies) });
@@ -4053,7 +4127,7 @@
           var customs = customBuyNows(st.cfg);
           var hit = customs.filter(function (c) { return path.indexOf(c) >= 0; })[0];
           if (!(hit || path.indexOf(st.buyNow) >= 0 || (e.target.closest && e.target.closest(BUY_NOW) === st.buyNow))) return;
-          if (v.pr.qualifies) track('brix_prepaid_offer_clicked', { percent: Number(v.pr.percent) });
+          if (v.pr.qualifies) track('brix_prepaid_offer_clicked', prepaidTrack(v.pr));
           var text = customs.length ? (hit || st.buyNow) : nativeButton(st.buyNow);
           if (!shiprocketOn() || !text || path.indexOf(text) < 0 || v.soldOut) return;
           var sel = selection();

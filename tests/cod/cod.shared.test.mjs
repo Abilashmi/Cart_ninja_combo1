@@ -425,3 +425,75 @@ test('below the minimum: the merchant\'s words with {amount} and {remaining}, el
   assert.equal(sanitizeCodSettings({ belowMinText: 'x'.repeat(200) }).belowMinText.length, 80);
   assert.equal(sanitizeCodSettings({ belowMinText: '' }, own).belowMinText, '', 'can be cleared');
 });
+
+test('fee by order value: the row an order falls in (from included, up to not), flat or %, gaps pay the normal fee', () => {
+  const s = sanitizeCodSettings({
+    enabled: true, codFeeEnabled: true, codFee: 25,
+    codFeeRanges: [
+      { from: 1000, to: 0, type: 'percent', value: 2 },
+      { from: 0, to: 500, type: 'flat', value: 50 },
+      { from: 500, to: 1000, type: 'flat', value: 30 },
+      { from: 5, to: 5, type: 'flat', value: 9 }, // empty range, dropped
+      { from: 'x', to: 'y', type: 'bad', value: -3 }, // junk → ₹0 from 0, flat
+    ],
+  });
+  assert.deepEqual(s.codFeeRanges.map((r) => [r.from, r.to, r.type, r.value]), [[0, 500, 'flat', 50], [0, 0, 'flat', 0], [500, 1000, 'flat', 30], [1000, 0, 'percent', 2]], 'sorted by from, empty ones dropped');
+  const t = sanitizeCodSettings({ enabled: true, codFeeEnabled: true, codFee: 25, codFeeRanges: [{ from: 0, to: 500, type: 'flat', value: 50 }, { from: 500, to: 1000, type: 'flat', value: 30 }, { from: 1000, to: 0, type: 'percent', value: 2 }] });
+  assert.equal(codFeeOf(t, 499.99), 50);
+  assert.equal(codFeeOf(t, 500), 30, 'from is included');
+  assert.equal(codFeeOf(t, 999.99), 30);
+  assert.equal(codFeeOf(t, 1000), 20, 'and above: 2% of 1000');
+  assert.equal(codFeeOf(t, 1499.5), 29.99, '2% of 1499.5, rounded like the % fee');
+  assert.equal(codFeeOf(t), 25, 'no order value known → the fixed fee');
+  const gap = sanitizeCodSettings({ enabled: true, codFeeEnabled: true, codFee: 25, codFeeRanges: [{ from: 0, to: 500, type: 'flat', value: 50 }, { from: 800, to: 0, type: 'flat', value: 0 }] });
+  assert.equal(codFeeOf(gap, 600), 25, 'a gap pays the fixed fee');
+  assert.equal(codFeeOf(gap, 900), 0, 'a ₹0 row = free COD');
+  assert.equal(codFeeOf({ ...t, codFeeEnabled: false }, 100), 0, 'fee switch off → nothing');
+  assert.deepEqual(codCharges(t, 700), { shipping: 0, codFee: 30, total: 30 });
+  assert.equal(codFeeOf(sanitizeCodSettings({ codFee: 80, codFeePercent: 10, codFeePercentFrom: 1000, codFeeEnabled: true }), 1000), 100, 'no rows: the older fee + % still work');
+  assert.equal(sanitizeCodSettings({ codFee: 3 }, t).codFeeRanges.length, 3, 'kept when not in the patch');
+  assert.deepEqual(sanitizeCodSettings({ codFeeRanges: [] }, t).codFeeRanges, [], 'an empty list clears them');
+  assert.equal(sanitizeCodSettings({ codFeeRanges: Array.from({ length: 30 }, (_, i) => ({ from: i, to: i + 1, type: 'flat', value: 1 })) }).codFeeRanges.length, 10, 'at most 10');
+  assert.equal(sanitizeCodSettings({ codFeeRanges: [{ from: 0, to: 0, type: 'percent', value: 80 }] }).codFeeRanges[0].value, 0, 'over 50% is refused');
+});
+
+test('fee by product: products and collections, highest fee, only-them replaces, mixed takes the higher', () => {
+  const s = sanitizeCodSettings({
+    enabled: true, codFeeEnabled: true, codFee: 40,
+    codFeeRules: [
+      { fee: 90, products: [{ id: 'gid://shopify/Product/7', title: 'Vase' }], collections: [{ id: 'gid://shopify/Collection/11', title: 'Fragile' }] },
+      { fee: 10, products: ['8'], collections: [] },
+      { fee: 5, products: [], collections: [] }, // no picks, dropped
+    ],
+  });
+  assert.equal(s.codFeeRules.length, 2);
+  const vase = { id: 'gid://shopify/Product/7', collections: [] };
+  const glass = { id: '9', collections: ['gid://shopify/Collection/11'] };
+  const tee = { id: '8', collections: [] };
+  const plain = { id: '5', collections: ['gid://shopify/Collection/2'] };
+  assert.equal(codFeeOf(s, 500, [vase]), 90);
+  assert.equal(codFeeOf(s, 500, [glass]), 90, 'by collection');
+  assert.equal(codFeeOf(s, 500, [tee]), 10, 'cheaper than the normal fee: only them → their fee');
+  assert.equal(codFeeOf(s, 500, [vase, tee]), 90, 'only rule products → the highest');
+  assert.equal(codFeeOf(s, 500, [tee, plain]), 40, 'mixed → the higher of the normal fee and theirs');
+  assert.equal(codFeeOf(s, 500, [vase, plain]), 90);
+  assert.equal(codFeeOf(s, 500, [plain]), 40, 'no rule → the normal fee');
+  assert.equal(codFeeOf(s, 500, ['7']), 90, 'bare ids work');
+  assert.equal(codFeeOf(s, 500, [{ id: '9' }]), 40, 'collections not known → not matched');
+  assert.equal(codFeeOf(s, 500), 40);
+  assert.equal(codFeeOf({ ...s, codFeeEnabled: false }, 500, [vase]), 0);
+  assert.deepEqual([...codRuleCollections(s)], ['gid://shopify/Collection/11'], 'the server asks Shopify about these collections');
+  assert.deepEqual(codRuleCollections({ ...s, codFeeEnabled: false }), []);
+  // the older single group still works next to rules
+  const legacy = sanitizeCodSettings({ enabled: true, codFeeEnabled: true, codFee: 40, codFeeProducts: { fee: 15, products: ['3'] } });
+  assert.equal(codFeeOf(legacy, 500, ['3']), 15);
+  assert.equal(codFeeOf(legacy, 500, ['3', '4']), 40);
+  // a range row and a product rule: the rule decides for its products
+  const both = sanitizeCodSettings({ enabled: true, codFeeEnabled: true, codFee: 40, codFeeRanges: [{ from: 0, to: 0, type: 'flat', value: 60 }], codFeeRules: [{ fee: 100, products: ['7'] }] });
+  assert.equal(codFeeOf(both, 500, ['7', '1']), 100);
+  assert.equal(codFeeOf(both, 500, ['1']), 60);
+  const caps = sanitizeCodSettings({ codFeeRules: Array.from({ length: 9 }, (_, i) => ({ fee: i, products: Array.from({ length: 50 }, (_, k) => String(1000 * (i + 1) + k)), collections: Array.from({ length: 20 }, (_, k) => String(k + 1)) })) });
+  assert.equal(caps.codFeeRules.length, 5, 'at most 5 rules');
+  assert.equal(caps.codFeeRules[0].products.length, 30);
+  assert.equal(caps.codFeeRules[0].collections.length, 10);
+});

@@ -581,6 +581,25 @@ if (scenario === 'live') {
       && /^Example: on a ₹1,599 order \(₹[\d,]+ shipping \+ ₹[\d,]+ COD fee\), the shopper pays ₹([\d,]+) now and ₹[\d,]+ on delivery\.$/.test(chargesText),
     chargesText);
   await page.getByText('A fixed amount', { exact: true }).click();
+  // Advance by order total: ₹1,599 in "₹1,000 and above" = 20% (₹320); overlapping rows are refused; a rule needs a pick.
+  await page.getByRole('button', { name: 'Add a range', exact: true }).last().click();
+  await page.getByLabel('From', { exact: true }).last().fill('1000');
+  await page.getByLabel('Advance type').last().selectOption('percent');
+  await page.getByLabel('Advance', { exact: true }).last().fill('20');
+  await page.waitForTimeout(150);
+  check('Advance by order total: ₹1,599 is in the "₹1,000 and above" row → 20% = ₹320', await page.getByText('Example: on a ₹1,599 order, the shopper pays ₹320 now and ₹1,279 on delivery.').count() === 1);
+  await page.getByRole('button', { name: 'Add a range', exact: true }).last().click();
+  await page.getByLabel('Advance', { exact: true }).last().fill('5');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.waitForTimeout(200);
+  check('Advance by order total: an open-ended row followed by another is refused', /overlap/i.test(await page.locator('.bcz-body').textContent()) && !(await page.evaluate(() => window.__SUBMITTED__)));
+  await page.getByRole('button', { name: 'Remove range 2' }).last().click();
+  await page.getByRole('button', { name: 'Add a product advance', exact: true }).click();
+  await page.getByLabel('Advance for rule 1').fill('300');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.waitForTimeout(200);
+  check('Advance by product: a rule with no product or collection is refused', /at least one product or collection/i.test(await page.locator('.bcz-body').textContent()) && !(await page.evaluate(() => window.__SUBMITTED__)));
+  await page.getByRole('button', { name: 'Remove rule 1' }).last().click();
   check('Partial COD: "Only offer part payment" off by default', !(await page.getByLabel('Only offer part payment').isChecked()));
   await page.getByLabel('Only offer part payment').check();
   await page.getByLabel('Offer from order value').fill('500');
@@ -676,6 +695,30 @@ if (scenario === 'live') {
   await page.waitForTimeout(200);
   check('Errors: Save opens that section and sends nothing', (await page.locator('.bcz-row.is-open .bcz-row-l').textContent()) === 'COD fee' && !(await page.evaluate(() => window.__SUBMITTED__)));
   await page.getByLabel('Fee amount').fill('40');
+  // Fee by order value: ₹1,299 is in "₹1,000 and above" = 2% of it (₹25.98); two rows that overlap are refused.
+  await openSec('COD fee');
+  await page.getByRole('button', { name: 'Add a range', exact: true }).click();
+  await page.getByLabel('From', { exact: true }).fill('1000');
+  await page.getByLabel('Fee type').selectOption('percent');
+  await page.getByLabel('Fee', { exact: true }).fill('2');
+  await page.waitForTimeout(1300);
+  {
+    const rows2 = await page.evaluate(() => [...document.querySelectorAll('.bcod-sum-r')].map((r) => r.textContent));
+    check('Fee by order value: a ₹1,299 order pays 2% (₹25.98), Total ₹1,324.98', rows2.some((r) => r.includes('25.98')) && rows2.some((r) => r.startsWith('Total') && r.includes('1,324.98')), rows2.join(' | '));
+  }
+  await page.getByRole('button', { name: 'Add a range', exact: true }).click();
+  await page.getByLabel('Fee', { exact: true }).nth(1).fill('5');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.waitForTimeout(200);
+  check('Fee by order value: an open-ended row followed by another is refused', /overlap/i.test(await page.locator('.bcz-body').textContent()) && !(await page.evaluate(() => window.__SUBMITTED__)));
+  await page.getByRole('button', { name: 'Remove range 2' }).click();
+  // Fee by product: a rule needs a product or collection.
+  await page.getByRole('button', { name: 'Add a product fee', exact: true }).click();
+  await page.getByLabel('Fee for rule 1').fill('90');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.waitForTimeout(200);
+  check('Fee by product: a rule with no product or collection is refused', /at least one product or collection/i.test(await page.locator('.bcz-body').textContent()) && !(await page.evaluate(() => window.__SUBMITTED__)));
+  await page.getByRole('button', { name: 'Remove rule 1' }).click();
   await page.locator('.bcz-pill').click();
   check('Active pill: switches COD off (saved with Save)', (await page.locator('.bcz-pill').textContent()) === 'Inactive');
   await page.locator('.bcz-pill').click();
@@ -685,6 +728,7 @@ if (scenario === 'live') {
   check('Save: Partial COD settings are sent',
     saved.partialCod?.enabled === true && saved.partialCod?.mode === 'fixed' && saved.partialCod?.amount === 75 && saved.partialCod?.percent === 10 && saved.partialCod?.minOrder === 500 && saved.partialCod?.only === true,
     JSON.stringify(saved.partialCod));
+  check('Save: the fee by order value is sent', JSON.stringify(saved.codFeeRanges) === JSON.stringify([{ from: 1000, to: 0, type: 'percent', value: 2 }]) && Array.isArray(saved.codFeeRules) && saved.codFeeRules.length === 0, JSON.stringify([saved.codFeeRanges, saved.codFeeRules]));
   check('Save: the below-minimum message is sent', saved.belowMinText === 'Add {remaining} more to order', String(saved.belowMinText));
   check('Save: "Pay online" on the refusal screen is sent as off', saved.rangePayOnline === false, String(saved.rangePayOnline));
   check('Save: Full payment settings are sent',
