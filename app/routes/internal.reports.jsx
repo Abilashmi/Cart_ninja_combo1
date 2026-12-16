@@ -49,7 +49,7 @@ function pickerPage(shops, { shop = '', from, to }, shares = []) {
   </form>
   ${sharesList(shares)}
   <form class="foot" method="post">
-    <a href="/internal/reports?fresh=1">Refresh the store list</a>
+    <span><a href="/internal/reports?fresh=1">Refresh the store list</a> · <a href="/internal/stores">Stores and features</a></span>
     <input type="hidden" name="intent" value="logout">
     <button class="plain" type="submit">Sign out</button>
   </form>`);

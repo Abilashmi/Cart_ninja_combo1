@@ -20,7 +20,7 @@ const planCache = new Map(); // shop -> { planKey, expiresAt }
 // Legacy shops.plan_name values (set before plan_key existed) mapped to the
 // new canonical plan keys. Only used as a fallback for rows that predate
 // the plan_key column — never used once plan_key is populated.
-function aliasLegacyPlanName(planName) {
+export function aliasLegacyPlanName(planName) {
   if (!planName) return 'free';
   const normalized = String(planName).toLowerCase();
   if (normalized === 'free') return 'free';
