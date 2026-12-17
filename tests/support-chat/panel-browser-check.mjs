@@ -16,7 +16,7 @@ const results = [];
 const check = (name, ok, detail = '') => { results.push(ok); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`); };
 
 const NONCE = 'dGVzdG5vbmNlMTIzNDU2';
-const CSP = `default-src 'none'; script-src 'nonce-${NONCE}'; connect-src 'self'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
+const CSP = `default-src 'none'; script-src 'nonce-${NONCE}'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
 const recent = new Date(Date.now() - 5 * 60_000).toISOString().slice(0, 19).replace('T', ' ');
 const CONVS = [
   { id: 7, shop: 'silverline.myshopify.com', status: 'open', needsTeam: true, aiPaused: true, unreadTeam: 2, lastMessageAt: recent, lastPreview: 'COD button is not showing',
@@ -29,6 +29,10 @@ const MESSAGES = {
     { id: 2, sender: 'ai', author: 'BRIX AI', body: 'Check COD Checkout > Customize > Product page.', at: recent },
     { id: 3, sender: 'merchant', author: '', body: '<img src=x onerror="window.__hacked=1"> still missing', at: recent },
     { id: 4, sender: 'system', author: 'BRIX Support', body: 'Got it. Someone from the BRIX team will reply here shortly.', at: recent },
+    { id: 5, sender: 'merchant', author: '', body: '', at: recent, files: [
+      { id: 'a'.repeat(24), name: 'checkout <b>screen</b>.png', mime: 'image/png', size: 2048 },
+      { id: 'b'.repeat(24), name: 'invoice.pdf', mime: 'application/pdf', size: 3 * 1048576 },
+    ] },
   ],
   8: [{ id: 9, sender: 'merchant', author: '', body: '<img src=x onerror=window.__hacked=1>', at: recent }],
 };
@@ -40,16 +44,26 @@ const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
 page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
 const posts = [];
+const fileGets = [];
 await page.route('**/*', async (route) => {
   const url = new URL(route.request().url());
   if (url.pathname === '/internal/chat') return route.fulfill({ contentType: 'text/html', headers: { 'Content-Security-Policy': CSP }, body: supportChatPanel(NONCE) });
   if (url.pathname === '/internal/chat/api') {
     const send = (data) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) });
+    if (url.searchParams.get('file')) { fileGets.push(url.searchParams.get('file')); return route.fulfill({ contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64') }); }
     if (route.request().method() === 'POST') {
-      const body = JSON.parse(route.request().postData() || '{}');
+      let body;
+      if ((route.request().headers()['content-type'] || '').includes('multipart/form-data')) {
+        const raw = route.request().postData() || '';
+        body = {};
+        for (const m of raw.matchAll(/name="(\w+)"\r\n\r\n([^\r]*)\r\n--/g)) body[m[1]] = m[2];
+        body.id = Number(body.id);
+        body.files = [...raw.matchAll(/name="files"; filename="([^"]*)"/g)].map((m) => m[1]);
+      } else body = JSON.parse(route.request().postData() || '{}');
       posts.push(body);
       if (body.intent === 'reply') {
-        const m = { id: 50 + posts.length, sender: 'team', author: body.author, body: body.body, at: recent };
+        const m = { id: 50 + posts.length, sender: 'team', author: body.author, body: body.body, at: recent,
+          ...(body.files && body.files.length ? { files: body.files.map((name, i) => ({ id: `${i}`.padEnd(24, 'd'), name, mime: name.endsWith('.pdf') ? 'application/pdf' : 'image/png', size: 100 })) } : {}) };
         MESSAGES[body.id].push(m);
         return send({ success: true, message: m });
       }
@@ -86,7 +100,13 @@ await page.locator('.m.merchant').first().waitFor();
 const info = await page.locator('#info').innerText();
 check('where it is from: store, owner, email, plan, page, app embed', ['Silverline', 'Gopi', 'owner@example.com', 'growth', '/app/cod', 'on', 'https://silverline925.in'].every((w) => info.includes(w)), info.replace(/\s+/g, ' '));
 check('features on / off as chips', (await page.locator('.chip.on').allInnerTexts()).join(',') === 'cod on,packs on');
-check('merchant HTML shows as text and never runs', (await page.locator('.msgs img').count()) === 0 && (await page.locator('.m.merchant p').nth(1).innerText()).startsWith('<img src=x') && !(await page.evaluate(() => window.__hacked)));
+check('merchant HTML shows as text and never runs', (await page.locator('.msgs p img').count()) === 0 && (await page.locator('.m.merchant p').nth(1).innerText()).startsWith('<img src=x') && !(await page.evaluate(() => window.__hacked)));
+const att = page.locator('.m.merchant a.att');
+check('a merchant\'s files show under the message: picture as a thumbnail, PDF as a link with its size', (await att.count()) === 2 && (await att.nth(0).locator('img').count()) === 1 && (await att.nth(1).innerText()) === 'invoice.pdf · 3.0 MB', await att.allInnerTexts().then((x) => x.join('|')));
+await page.waitForFunction(() => { const i = document.querySelector('.m.merchant a.att img'); return i && i.complete && i.naturalWidth === 1; });
+check('the picture loads under the page\'s own CSP, from the team file address', fileGets.includes('a'.repeat(24)));
+check('file links open in a new tab, behind the team address; names are text only', (await att.nth(0).getAttribute('href')) === `/internal/chat/api?file=${'a'.repeat(24)}` && (await att.nth(0).getAttribute('target')) === '_blank' && (await att.nth(0).getAttribute('rel')) === 'noopener' && (await att.nth(0).locator('img').getAttribute('alt')) === 'checkout <b>screen</b>.png' && (await page.locator('.msgs b').count()) === 0);
+check('a file-only message has no empty text bubble', (await page.locator('.m.merchant').nth(2).locator('p').count()) === 0);
 await page.waitForTimeout(300);
 check('opening a chat marks it read', posts.some((p) => p.intent === 'update' && p.id === 7 && p.read));
 
@@ -98,7 +118,7 @@ await reply0.click();
 const typed = 'Hello there, I am looking at your COD settings now';
 const half = Math.floor(typed.length / 2);
 await page.keyboard.type(typed.slice(0, half), { delay: 60 });
-MESSAGES[7].push({ id: 5, sender: 'merchant', author: '', body: 'Any update?', at: recent });
+MESSAGES[7].push({ id: 10, sender: 'merchant', author: '', body: 'Any update?', at: recent });
 await page.waitForTimeout(3500);
 await page.keyboard.type(typed.slice(half), { delay: 60 });
 await page.waitForTimeout(3500);
@@ -117,6 +137,23 @@ await page.locator('.m.team').waitFor();
 const reply = posts.find((p) => p.intent === 'reply');
 check('reply is sent as Priya with the quick reply added', reply && reply.author === 'Priya' && reply.body === 'Hi, checking now.\nPlease refresh your store and check again.', JSON.stringify(reply));
 check('the reply shows in the chat', (await page.locator('.m.team span').innerText()).includes('Priya'));
+
+// A reply of only files: attach, a wrong type and a big file are refused, a chip can go, then it is sent as a form.
+const png1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+await page.setInputFiles('#reply-file', [{ name: 'x.svg', mimeType: 'image/svg+xml', buffer: Buffer.from('<svg/>') }]);
+check('reply: an SVG is refused', (await page.locator('#reply-err').innerText()).includes('Only PNG'));
+await page.setInputFiles('#reply-file', [{ name: 'huge.png', mimeType: 'image/png', buffer: Buffer.alloc(6 * 1024 * 1024) }]);
+check('reply: a 6 MB file is refused', (await page.locator('#reply-err').innerText()).includes('over 5 MB'));
+await page.setInputFiles('#reply-file', [{ name: 'steps.png', mimeType: 'image/png', buffer: png1 }, { name: 'guide.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4') }, { name: 'drop.png', mimeType: 'image/png', buffer: png1 }]);
+check('reply: chips show the files (3 max)', (await page.locator('#reply-files .chip').count()) === 3);
+await page.locator('#reply-files .chip', { hasText: 'drop.png' }).getByRole('button').click();
+check('reply: a chip can be removed', (await page.locator('#reply-files .chip').count()) === 2);
+await page.locator('#reply').fill('');
+await page.getByRole('button', { name: 'Send' }).click();
+await page.locator('.m.team a.att.doc', { hasText: 'guide.pdf' }).waitFor();
+const fileReply = posts.filter((p) => p.intent === 'reply').at(-1);
+check('reply: sent as a form with the files and the name', fileReply && fileReply.author === 'Priya' && fileReply.files.join('|') === 'steps.png|guide.pdf', JSON.stringify(fileReply));
+check('reply: the files show in the chat and the chips are cleared', (await page.locator('.m.team a.att').count()) === 2 && (await page.locator('#reply-files .chip').count()) === 0);
 
 await page.getByRole('button', { name: 'Hand back to AI' }).click();
 await page.getByRole('button', { name: 'Take over' }).waitFor();

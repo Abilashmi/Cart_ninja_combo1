@@ -33,14 +33,21 @@ export function fakeDb() {
         return [{ affectedRows: 1 }];
       }
       if (s.startsWith('INSERT INTO support_chat_messages')) {
-        t.msgs.push({ id: ++msgId, conversation_id: p[0], sender: p[1], author: p[2], body: p[3], created_at: p[4], links: p[5] ?? null });
+        t.msgs.push({ id: ++msgId, conversation_id: p[0], sender: p[1], author: p[2], body: p[3], created_at: p[4], links: p[5] ?? null, files: p[6] ?? null });
         return [{ insertId: msgId, affectedRows: 1 }];
       }
-      if (s.startsWith('SELECT id, sender, author, body, links, created_at FROM support_chat_messages WHERE conversation_id = ? AND id > ?')) {
+      if (s.startsWith('SELECT id, sender, author, body, links, files, created_at FROM support_chat_messages WHERE conversation_id = ? AND id > ?')) {
         return [t.msgs.filter((m) => m.conversation_id === p[0] && m.id > p[1])];
       }
-      if (s.startsWith('SELECT id, sender, author, body, links, created_at FROM support_chat_messages WHERE conversation_id = ? ORDER BY id DESC')) {
+      if (s.startsWith('SELECT id, sender, author, body, links, files, created_at FROM support_chat_messages WHERE conversation_id = ? ORDER BY id DESC')) {
         return [t.msgs.filter((m) => m.conversation_id === p[0]).reverse().slice(0, 150)];
+      }
+      if (s.startsWith('SELECT m.conversation_id, m.files FROM support_chat_messages m')) {
+        // Scoped to a shop (JOIN) or any; `files LIKE` = the id in the stored JSON.
+        const scoped = s.includes('c.shop = ?');
+        const [shop, like] = scoped ? p : [null, p[0]];
+        const needle = like.replace(/%/g, '');
+        return [t.msgs.filter((m) => m.files && m.files.includes(needle) && (!scoped || conv(m.conversation_id)?.shop === shop)).slice(0, 1)];
       }
       if (s.startsWith('SELECT COUNT(*) AS n FROM support_chat_messages')) {
         return [[{ n: t.msgs.filter((m) => m.conversation_id === p[0] && m.sender === 'ai' && m.created_at >= p[1]).length }]];

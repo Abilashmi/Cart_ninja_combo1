@@ -213,7 +213,7 @@ test('Node: the webhook payload becomes the same COD phone hash, order ids, and 
 
   let deletedSessionsFor = null;
   const sessions = { session: { deleteMany: async ({ where }) => { deletedSessionsFor = where.shop; return { count: 2 }; } } };
-  const shopOut = await redactShop(B, { fetchImpl: spy, sessions });
+  const shopOut = await redactShop(B, { fetchImpl: spy, sessions, eraseChatFiles: false });
   assert.equal(deletedSessionsFor, B);
   assert.equal(shopOut.sessionsDeleted, 2);
   assert.equal((await sql('SELECT COUNT(*) n FROM cod_orders WHERE shop = ? AND customer_name IS NOT NULL', [B]))[0].n, 0);
@@ -224,10 +224,10 @@ test('Node: a failing PHP call is retried, then reported', async () => {
   const { redactShop } = await import('../../app/services/compliance.server.js');
   let calls = 0;
   const flaky = async (url, init) => { calls += 1; return calls < 3 ? new Response('busy', { status: 503 }) : fetch(url, init); };
-  await redactShop(A, { fetchImpl: flaky, retry: { delayMs: 1 } });
+  await redactShop(A, { eraseChatFiles: false, fetchImpl: flaky, retry: { delayMs: 1 } });
   assert.equal(calls, 3);
   const down = async () => new Response('down', { status: 503 });
-  await assert.rejects(redactShop(A, { fetchImpl: down, retry: { attempts: 2, delayMs: 1 } }), /shop-redact\.php answered 503/);
+  await assert.rejects(redactShop(A, { eraseChatFiles: false, fetchImpl: down, retry: { attempts: 2, delayMs: 1 } }), /shop-redact\.php answered 503/);
 });
 
 test('uninstall_shop.php: with the secret, marks the shop inactive (it used to fail on its own DB connection)', async () => {

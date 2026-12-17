@@ -48,6 +48,12 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .m.merchant p{background:var(--bg)}
 .m.team{align-self:flex-end;align-items:flex-end}.m.team p{background:var(--team)}
 .m.ai{align-self:flex-end;align-items:flex-end}.m.ai p{border-style:dashed}
+.pend{display:flex;flex-wrap:wrap;gap:6px}
+.pend .chip{display:inline-flex;align-items:center;gap:4px;padding:2px 4px 2px 8px}
+.pend .chip button{border:0;background:transparent;color:var(--muted);cursor:pointer;font:inherit;padding:0 4px}
+.att{display:block;margin-top:4px;line-height:0}
+.att img{max-width:100%;max-height:220px;border-radius:8px;border:1px solid var(--line);background:#fff}
+.att.doc{display:inline-block;line-height:1.4;border:1px solid var(--line);border-radius:8px;padding:5px 10px;background:var(--panel);color:var(--accent);word-break:break-all}
 .note{align-self:center;font-size:12px;color:var(--warn);background:var(--warnbg);border-radius:8px;padding:5px 10px;white-space:pre-wrap;max-width:80%}
 .reply{border-top:1px solid var(--line);padding:10px;display:flex;flex-direction:column;gap:8px;background:var(--panel)}
 .reply textarea{width:100%;min-height:70px;resize:vertical}
@@ -112,8 +118,9 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
     return n;
   }
   function api(method, query, body) {
+    var form = typeof FormData !== 'undefined' && body instanceof FormData; // a reply with files sets its own Content-Type
     return fetch(API + (query || ''), method === 'GET' ? { credentials: 'same-origin' } : {
-      method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', credentials: 'same-origin', headers: form ? undefined : { 'Content-Type': 'application/json' }, body: form ? body : JSON.stringify(body),
     }).then(function (r) { return r.json().catch(function () { return { success: false, error: 'Bad answer from the server.' }; }); });
   }
   function ago(at) {
@@ -205,8 +212,34 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
     var quick = el('select', { id: 'quick', 'aria-label': 'Quick replies', on: { change: function (e) { if (e.target.value) { area.value = (area.value ? area.value + '\\n' : '') + e.target.value; e.target.value = ''; area.focus(); } } } });
     box.appendChild(el('div', { class: 'chat-head', id: 'chat-head' }));
     box.appendChild(el('div', { class: 'msgs', id: 'msgs' }));
-    box.appendChild(el('div', { class: 'reply' }, [area, el('div', { class: 'row' }, [quick, el('button', { type: 'button', class: 'main', on: { click: sendReply }, text: 'Send' }), el('span', { class: 'err', id: 'reply-err' })])]));
+    // Files for the next reply (screenshots, PDFs: 3 max, 5 MB each; the server checks again).
+    picked = [];
+    var pick = el('input', { type: 'file', id: 'reply-file', hidden: true, multiple: true, accept: 'image/png,image/jpeg,image/webp,image/gif,application/pdf' });
+    pick.addEventListener('change', function () { addPicked(pick.files); pick.value = ''; });
+    area.addEventListener('paste', function (e) { var fs = e.clipboardData && e.clipboardData.files; if (fs && fs.length) { e.preventDefault(); addPicked(fs); } });
+    box.appendChild(el('div', { class: 'reply' }, [area, el('div', { class: 'pend', id: 'reply-files' }), el('div', { class: 'row' }, [quick, pick, el('button', { type: 'button', class: 'plain', id: 'reply-attach', title: 'Attach a screenshot or PDF', on: { click: function () { pick.click(); } }, text: 'Attach' }), el('button', { type: 'button', class: 'main', on: { click: sendReply }, text: 'Send' }), el('span', { class: 'err', id: 'reply-err' })])]));
     fillQuick();
+  }
+  var picked = [];
+  var FILE_MAX = 5 * 1024 * 1024;
+  function addPicked(list) {
+    var err = document.getElementById('reply-err');
+    err.textContent = '';
+    [].forEach.call(list, function (f) {
+      if (picked.length >= 3) { err.textContent = 'Up to 3 files per reply.'; return; }
+      if (!/\\.(png|jpe?g|webp|gif|pdf)$/i.test(f.name) && !/^(image\\/(png|jpeg|webp|gif)|application\\/pdf)$/.test(f.type)) { err.textContent = 'Only PNG, JPG, WebP, GIF or PDF files.'; return; }
+      if (f.size > FILE_MAX) { err.textContent = f.name + ' is over 5 MB.'; return; }
+      picked.push(f);
+    });
+    drawPicked();
+  }
+  function drawPicked() {
+    var box = document.getElementById('reply-files');
+    if (!box) return;
+    box.textContent = '';
+    picked.forEach(function (f, i) {
+      box.appendChild(el('span', { class: 'chip' }, [f.name, el('button', { type: 'button', 'aria-label': 'Remove ' + f.name, text: '×', on: { click: function () { picked.splice(i, 1); drawPicked(); } } })]));
+    });
   }
   function fillQuick() {
     var sel = document.getElementById('quick');
@@ -232,7 +265,16 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
   function messageNode(m) {
     if (m.sender === 'system') return el('div', { class: 'note', text: m.body });
     var who = m.sender === 'merchant' ? 'Merchant' : m.sender === 'ai' ? 'BRIX AI' : (m.author || 'Team');
-    return el('div', { class: 'm ' + m.sender }, [el('span', { text: who + ' · ' + ago(m.at) }), el('p', { text: m.body })]);
+    return el('div', { class: 'm ' + m.sender }, [el('span', { text: who + ' · ' + ago(m.at) }), m.body ? el('p', { text: m.body }) : null].concat(fileNodes(m)));
+  }
+  // What the merchant attached: pictures open full size in a new tab, PDFs download. Names only as text.
+  function sizeText(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB'; }
+  function fileNodes(m) {
+    return (m.files || []).map(function (f) {
+      var url = API + '?file=' + encodeURIComponent(f.id);
+      if (String(f.mime).indexOf('image/') === 0) return el('a', { class: 'att', href: url, target: '_blank', rel: 'noopener' }, [el('img', { src: url, alt: f.name, loading: 'lazy' })]);
+      return el('a', { class: 'att doc', href: url, target: '_blank', rel: 'noopener', text: f.name + (f.size ? ' · ' + sizeText(f.size) : '') });
+    });
   }
   // New messages go at the end; the view follows them only when it was already at the bottom.
   function appendMessages(list, toBottom) {
@@ -295,13 +337,21 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
     var text = area.value.trim();
     var err = document.getElementById('reply-err');
     var author = document.getElementById('agent').value.trim();
-    if (!text) return;
+    if (!text && !picked.length) return;
     if (!author) { err.textContent = 'Write your name at the top first.'; document.getElementById('agent').focus(); return; }
     err.textContent = '';
     var id = state.id;
-    api('POST', '', { intent: 'reply', id: id, body: text, author: author }).then(function (res) {
+    var payload = { intent: 'reply', id: id, body: text, author: author };
+    var sentFiles = picked.slice();
+    if (sentFiles.length) {
+      payload = new FormData();
+      Object.keys({ intent: 1, id: 1, body: 1, author: 1 }).forEach(function (k) { payload.append(k, k === 'intent' ? 'reply' : k === 'id' ? id : k === 'body' ? text : author); });
+      sentFiles.forEach(function (f) { payload.append('files', f, f.name); });
+    }
+    api('POST', '', payload).then(function (res) {
       if (!res.success) { err.textContent = res.error || 'Not sent.'; return; }
       if (area.value.trim() === text) area.value = '';
+      if (id === state.id) { picked = picked.filter(function (f) { return sentFiles.indexOf(f) === -1; }); drawPicked(); }
       if (id === state.id && res.message) {
         appendMessages([res.message], true);
         if (state.conv) { state.conv.aiPaused = true; state.conv.needsTeam = false; drawHead(); }

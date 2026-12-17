@@ -1,6 +1,9 @@
 // The merchant side of the BRIX support chat (components/support/SupportChat.jsx).
 // GET ?after=<id>  = settings, the chat and new messages.
-// POST { intent: 'send', body, page, embed } | { intent: 'read' } | { intent: 'team' }.
+// POST { intent: 'send', body, page, embed } | { intent: 'read' } | { intent: 'team' }
+//   (JSON), or a multipart form with the same fields (intent, body, page, embed,
+//   locale) plus up to 3 `files` (screenshots, PDFs: utils/support-chat.shared.js).
+// GET ?file=<id> = one attached file of this store (the widget fetches it with the session token).
 // The store is the signed-in shop (never from the browser). With a message,
 // what the team needs to know about the store is saved on the chat (at most
 // every 10 minutes): name, domain, email, plan, page, app embed, features on.
@@ -9,8 +12,9 @@ import { getShopPlan } from '../services/plan-permissions.server';
 import { loadModuleStatus } from '../services/home-status.server';
 import { afterResponse } from '../services/webhook-queue.server';
 import {
-  aiAnswer, contextIsStale, getMerchantChat, merchantAskTeam, merchantMarkRead, merchantSend,
+  aiAnswer, contextIsStale, getMerchantChat, merchantAskTeam, merchantMarkRead, merchantSend, readChatFile,
 } from '../services/support-chat.server';
+import { fileResponse, readRequest } from '../services/support-chat-files.server';
 
 const SEND_LIMIT = 20; // messages per store per minute
 const sent = new Map();
@@ -49,8 +53,13 @@ async function storeContext(admin, shop, { page, embed, locale }) {
 
 export async function loader({ request }) {
   const { session } = await authenticate.admin(request);
-  const after = Number(new URL(request.url).searchParams.get('after')) || 0;
+  const params = new URL(request.url).searchParams;
+  const after = Number(params.get('after')) || 0;
   try {
+    if (params.get('file')) {
+      const found = await readChatFile(session.shop, params.get('file'));
+      return found ? fileResponse(found.file, found.bytes) : new Response('File not found', { status: 404 });
+    }
     return Response.json({ success: true, ...(await getMerchantChat(session.shop, { after })) });
   } catch (e) {
     console.error('[support-chat] load failed:', e.message);
@@ -61,7 +70,14 @@ export async function loader({ request }) {
 export async function action({ request }) {
   const { session, admin } = await authenticate.admin(request);
   const shop = session.shop;
-  const body = await request.json().catch(() => ({}));
+  // Plain messages are JSON; a message with files is a multipart form.
+  let body;
+  let files;
+  try {
+    ({ body, files } = await readRequest(request));
+  } catch (e) {
+    return Response.json({ success: false, error: e.message }, { status: 400 });
+  }
   try {
     if (body.intent === 'read') {
       await merchantMarkRead(shop);
@@ -73,11 +89,11 @@ export async function action({ request }) {
     if (body.intent !== 'send') return Response.json({ success: false, error: 'Unknown request.' }, { status: 400 });
     if (tooFast(shop)) return Response.json({ success: false, error: 'You are sending messages very fast. Please wait a moment.' }, { status: 429 });
     const context = (await contextIsStale(shop)) ? await storeContext(admin, shop, body) : null;
-    const { message, aiWillAnswer } = await merchantSend(shop, { body: body.body, context });
+    const { message, aiWillAnswer } = await merchantSend(shop, { body: body.body, context, files });
     if (aiWillAnswer) afterResponse('support-chat-ai', () => aiAnswer(shop));
     return Response.json({ success: true, message, aiWillAnswer });
   } catch (e) {
-    if (e.code === 'empty' || e.code === 'off') return Response.json({ success: false, error: e.message }, { status: 400 });
+    if (e.code === 'empty' || e.code === 'off' || e.code === 'file') return Response.json({ success: false, error: e.message }, { status: 400 });
     console.error('[support-chat] action failed:', e.message);
     return Response.json({ success: false, error: 'Your message could not be sent. Please try again.' }, { status: 500 });
   }

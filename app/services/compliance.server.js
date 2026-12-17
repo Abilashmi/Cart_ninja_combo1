@@ -68,7 +68,9 @@ export async function redactCustomer(shop, payload, deps = {}) {
 
 /** shop/redact */
 export async function redactShop(shop, deps = {}) {
-  const { fetchImpl = fetch, sessions, retry = {} } = deps;
+  const { fetchImpl = fetch, sessions, retry = {}, eraseChatFiles } = deps;
+  // The chat's files first: the PHP erase deletes the chat rows that say which folder they are in.
+  if (eraseChatFiles !== false) await (eraseChatFiles || (async (s) => (await import("./support-chat.server")).eraseChatFiles(s)))(shop);
   const php = await withRetry(`shop/redact ${shop}`, () => callPhp("shop-redact.php", { shop_domain: shop }, fetchImpl), retry);
   let sessionsDeleted = 0;
   if (sessions) {

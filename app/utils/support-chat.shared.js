@@ -131,3 +131,50 @@ export function cleanLinks(raw) {
   }
   return out;
 }
+
+/* ---------- attached files ---------- */
+
+// What a merchant can attach to a message (screenshots, PDFs). The type is read from the file's
+// first bytes, never from its name or the browser's word for it; SVG and HTML are not allowed.
+export const CHAT_FILES_MAX = 3;
+export const CHAT_FILE_BYTES = 5 * 1024 * 1024;
+export const CHAT_FILE_TYPES = Object.freeze({
+  'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'application/pdf': 'pdf',
+});
+
+/** The file type (a CHAT_FILE_TYPES key) from the first bytes (Uint8Array / Buffer), or null when it isn't an allowed one. */
+export function sniffFileType(bytes) {
+  const b = bytes || [];
+  const at = (i, str) => [...str].every((ch, k) => b[i + k] === ch.charCodeAt(0));
+  if (b.length >= 8 && b[0] === 0x89 && at(1, 'PNG') && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a) return 'image/png';
+  if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b.length >= 6 && (at(0, 'GIF87a') || at(0, 'GIF89a'))) return 'image/gif';
+  if (b.length >= 12 && at(0, 'RIFF') && at(8, 'WEBP')) return 'image/webp';
+  if (b.length >= 5 && at(0, '%PDF-')) return 'application/pdf';
+  return null;
+}
+
+/** A name that is safe to show and to put in a header: no path, no markup or control characters, ends in the real extension. */
+export function cleanFileName(name, ext) {
+  let base = String(name ?? '').replace(/\\/g, '/').split('/').pop().replace(/\.[^.]*$/, '');
+  base = base.replace(/[^\p{L}\p{M}\p{N} ._()-]+/gu, '').replace(/\s+/g, ' ').replace(/^[\s.]+|[\s.]+$/g, '');
+  return `${(base || 'file').slice(0, 60)}.${ext}`;
+}
+
+/** The valid entries of a message's stored files JSON (anything else is dropped): [{ id, name, mime, size }]. */
+export function cleanFileList(raw) {
+  let data = raw;
+  if (typeof raw === 'string') { try { data = JSON.parse(raw); } catch { return []; } }
+  if (!Array.isArray(data)) return [];
+  return data
+    .filter((f) => f && typeof f.id === 'string' && /^[a-f0-9]{24}$/.test(f.id) && typeof f.name === 'string' && Object.hasOwn(CHAT_FILE_TYPES, f.mime))
+    .slice(0, CHAT_FILES_MAX)
+    .map((f) => ({ id: f.id, name: f.name.slice(0, 80), mime: f.mime, size: Math.max(0, Math.round(Number(f.size) || 0)) }));
+}
+
+/** "[Attached: a.png, b.pdf]" for the AI and the team's ticket; '' with no files. `url(file)` adds an address after each name. */
+export function filesNote(files, url) {
+  const list = Array.isArray(files) ? files : [];
+  if (!list.length) return '';
+  return `\n[Attached: ${list.map((f) => (url ? `${f.name} (${url(f)})` : f.name)).join(', ')}]`;
+}

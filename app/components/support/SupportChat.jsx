@@ -12,7 +12,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router';
 import { useT } from '../../i18n/admin';
 import { embedStatusFrom } from '../shared/useAppEmbedStatus';
-import { CHAT_MESSAGE_MAX, cleanLinks } from '../../utils/support-chat.shared.js';
+import {
+  CHAT_FILE_BYTES, CHAT_FILES_MAX, CHAT_FILE_TYPES, CHAT_MESSAGE_MAX, cleanLinks,
+} from '../../utils/support-chat.shared.js';
 
 const API = '/api/support-chat';
 const POLL_OPEN_MS = 4000;
@@ -34,6 +36,44 @@ function TeamLinks({ links }) {
     </div>
   );
 }
+
+const fileSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+const acceptedFile = (f) => /\.(png|jpe?g|webp|gif|pdf)$/i.test(f.name) || Object.hasOwn(CHAT_FILE_TYPES, f.type);
+
+// A file attached to a message. Pictures are fetched with the session token (App Bridge adds it to fetch;
+// a plain <img> request would not carry it) and shown as a thumbnail that opens full size; a PDF downloads.
+function ChatFile({ file }) {
+  const [url, setUrl] = useState('');
+  const image = file.mime.startsWith('image/');
+  const load = useCallback(async () => {
+    const res = await fetch(`${API}?file=${encodeURIComponent(file.id)}`);
+    if (!res.ok) throw new Error('missing');
+    return URL.createObjectURL(await res.blob());
+  }, [file.id]);
+  useEffect(() => {
+    if (!image) return undefined;
+    let gone = false;
+    let made = '';
+    load().then((u) => { if (gone) URL.revokeObjectURL(u); else { made = u; setUrl(u); } }).catch(() => {});
+    return () => { gone = true; if (made) URL.revokeObjectURL(made); };
+  }, [image, load]);
+  if (image) {
+    return url
+      ? <button type="button" className="bxsc-img" aria-label={file.name} onClick={() => window.open(url, '_blank', 'noopener')}><img src={url} alt={file.name} /></button>
+      : <span className="bxsc-doc">{file.name}</span>;
+  }
+  const download = async () => {
+    try {
+      const u = await load();
+      const a = document.createElement('a');
+      a.href = u; a.download = file.name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(u), 10000);
+    } catch { /* the file is gone: nothing to open */ }
+  };
+  return <button type="button" className="bxsc-doc" onClick={download}>{file.name}{file.size ? ` · ${fileSize(file.size)}` : ''}</button>;
+}
+
+const FilesBox = ({ files }) => (files?.length ? <div className="bxsc-files">{files.map((f) => <ChatFile key={f.id} file={f} />)}</div> : null);
 
 // Book a demo with the BRIX team (Calendly), under the greeting in the bubble and in the chat.
 const DEMO_URL = 'https://calendly.com/d/d3rx-t58-th3/brix-product-demo';
@@ -91,6 +131,18 @@ const CSS = `
 .bxsc-link:hover{background:#f3f4f6}
 .bxsc-link:focus-visible{outline:2px solid #2c6ecb;outline-offset:2px}
 .bxsc-person:hover{background:#f3f4f6}
+.bxsc-files{display:flex;flex-direction:column;gap:6px;margin-top:4px;align-items:inherit}
+.bxsc-img{border:0;padding:0;background:transparent;cursor:zoom-in;line-height:0}
+.bxsc-img img{max-width:100%;max-height:150px;border-radius:8px;border:1px solid #e5e7eb;background:#fff}
+.bxsc-doc{display:inline-block;border:1px solid #d1d5db;background:#fff;border-radius:8px;padding:6px 10px;font:600 12.5px/1.3 inherit;color:#111;cursor:pointer;word-break:break-all;text-align:start}
+.bxsc-pending{display:flex;flex-wrap:wrap;gap:6px;padding:8px 10px 0;background:#fff;border-top:1px solid #e5e7eb}
+.bxsc-chip{display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:3px 4px 3px 10px;border-radius:999px;background:#f3f4f6;border:1px solid #e5e7eb;font-size:12px}
+.bxsc-chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px}
+.bxsc-chip button{border:0;background:transparent;cursor:pointer;color:#6b7280;width:20px;height:20px;border-radius:50%;display:flex;align-items:center;justify-content:center;padding:0}
+.bxsc-chip button:hover{background:#e5e7eb;color:#111}
+.bxsc-attach{flex:none;width:40px;height:40px;border:1px solid #d1d5db;border-radius:10px;background:#fff;color:#4b5563;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.bxsc-attach:hover{border-color:#111;color:#111}
+.bxsc-attach[disabled]{opacity:.45;cursor:default}
 .bxsc-foot{border-top:1px solid #e5e7eb;padding:10px;display:flex;gap:8px;align-items:flex-end;background:#fff}
 .bxsc-foot textarea{flex:1;resize:none;border:1px solid #d1d5db;border-radius:10px;padding:9px 10px;font:inherit;max-height:120px;min-height:40px}
 .bxsc-send{border:0;background:#111;color:#fff;border-radius:10px;height:40px;padding:0 14px;font:600 14px/1 inherit;cursor:pointer}
@@ -110,8 +162,10 @@ const ChatIcon = ({ size = 20 }) => (
 const BrixAvatar = () => <span className="bxsc-av"><img src="/brix-mark.png" alt="" width="24" height="24" /></span>;
 
 async function call(method, body, after = 0) {
+  // A FormData body (a message with files) sets its own Content-Type, with the boundary.
+  const form = typeof FormData !== 'undefined' && body instanceof FormData;
   const res = await fetch(method === 'GET' ? `${API}?after=${after}` : API, method === 'GET' ? undefined : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    method: 'POST', headers: form ? undefined : { 'Content-Type': 'application/json' }, body: form ? body : JSON.stringify(body),
   });
   const json = await res.json().catch(() => ({ success: false }));
   if (!res.ok || !json.success) throw new Error(json.error || 'failed');
@@ -140,6 +194,8 @@ export default function SupportChat() {
   const [conversation, setConversation] = useState(null);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
+  const [pending, setPending] = useState([]); // files chosen for the next message
+  const fileInput = useRef(null);
   const [sending, setSending] = useState(false);
   const [waitingSince, setWaitingSince] = useState(0);
   const [error, setError] = useState('');
@@ -196,14 +252,36 @@ export default function SupportChat() {
     return () => window.removeEventListener('keydown', onKey);
   }, [open]);
 
+  // Attach: PNG / JPG / WebP / GIF / PDF, a few files of a few MB (the server checks again).
+  const addFiles = (list) => {
+    const next = [...pending];
+    let problem = '';
+    [...list].forEach((f) => {
+      if (next.length >= CHAT_FILES_MAX) problem = t('admin.chat.file_many', { count: CHAT_FILES_MAX });
+      else if (!acceptedFile(f)) problem = t('admin.chat.file_type');
+      else if (f.size > CHAT_FILE_BYTES) problem = t('admin.chat.file_big', { name: f.name, mb: Math.round(CHAT_FILE_BYTES / 1048576) });
+      else next.push(f);
+    });
+    setPending(next);
+    setError(problem);
+  };
+
   const send = async () => {
     const text = input.trim();
-    if (!text || sending) return;
+    if ((!text && !pending.length) || sending) return;
     setSending(true);
     setError('');
     try {
-      const res = await call('POST', { intent: 'send', body: text, page: location.pathname, embed: await embedStatus(), locale: document.documentElement.lang || '' });
+      const fields = { intent: 'send', body: text, page: location.pathname, embed: await embedStatus(), locale: document.documentElement.lang || '' };
+      let payload = fields;
+      if (pending.length) {
+        payload = new FormData();
+        Object.entries(fields).forEach(([k, v]) => payload.append(k, v));
+        pending.forEach((f) => payload.append('files', f, f.name));
+      }
+      const res = await call('POST', payload);
       setInput('');
+      setPending([]);
       setMessages((list) => {
         const next = mergeMessages(list, [res.message]);
         lastId.current = Math.max(lastId.current, res.message.id || 0);
@@ -280,7 +358,8 @@ export default function SupportChat() {
               : (
                 <div key={m.id} className={`bxsc-msg ${m.sender === 'merchant' ? 'me' : `them${m.sender === 'team' ? ' team' : ''}`}`}>
                   {m.sender !== 'merchant' && <span>{m.sender === 'ai' ? t('admin.chat.ai_label') : m.author || settings.teamName}</span>}
-                  <p>{m.body}</p>
+                  {m.body ? <p>{m.body}</p> : null}
+                  <FilesBox files={m.files} />
                   {m.sender === 'team' && <TeamLinks links={m.links} />}
                 </div>
               )))}
@@ -288,11 +367,29 @@ export default function SupportChat() {
             {canAskTeam && !waiting && <button type="button" className="bxsc-person" onClick={askTeam}>{t('admin.chat.talk_to_team')}</button>}
           </div>
           {error && <div className="bxsc-err" role="alert">{error}</div>}
+          {pending.length > 0 && (
+            <div className="bxsc-pending">
+              {pending.map((f, i) => (
+                <span className="bxsc-chip" key={`${f.name}-${i}`}>
+                  <span>{f.name}</span>
+                  <button type="button" aria-label={t('admin.chat.remove_file', { name: f.name })} onClick={() => setPending((cur) => cur.filter((_, k) => k !== i))}>
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           <div className="bxsc-foot">
+            <input ref={fileInput} type="file" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,.png,.jpg,.jpeg,.webp,.gif,.pdf"
+              onChange={(e) => { addFiles(e.target.files); e.target.value = ''; }} />
+            <button type="button" className="bxsc-attach" disabled={sending} aria-label={t('admin.chat.attach')} title={t('admin.chat.attach')} onClick={() => fileInput.current?.click()}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21.4 11.6l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5" /></svg>
+            </button>
             <textarea rows={1} value={input} maxLength={CHAT_MESSAGE_MAX} placeholder={t('admin.chat.placeholder')} aria-label={t('admin.chat.placeholder')}
               onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
-            <button type="button" className="bxsc-send" onClick={send} disabled={sending || !input.trim()}>{t('admin.chat.send')}</button>
+              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }}
+              onPaste={(e) => { const fs = e.clipboardData?.files; if (fs?.length) { e.preventDefault(); addFiles(fs); } }} />
+            <button type="button" className="bxsc-send" onClick={send} disabled={sending || (!input.trim() && !pending.length)}>{t('admin.chat.send')}</button>
           </div>
           {settings.aiEnabled && <div className="bxsc-hint">{t('admin.chat.ai_note')}</div>}
         </section>
