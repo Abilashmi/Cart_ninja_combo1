@@ -4,7 +4,8 @@
 
 export const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-export function internalPage(title, body) {
+/** `wide`: a page with a table (Stores), the others keep the narrow column. `css`: extra rules. */
+export function internalPage(title, body, { wide = false, css = '' } = {}) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -35,8 +36,10 @@ export function internalPage(title, body) {
   .error { color: var(--bad); font-weight: 600; }
   .foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; align-items: center; font-size: 14px; }
   a { color: var(--accent); }
+  main.wide { max-width: 1440px; }
+${css}
 </style>
 </head>
-<body><main>${body}</main></body>
+<body><main${wide ? ' class="wide"' : ''}>${body}</main></body>
 </html>`;
 }

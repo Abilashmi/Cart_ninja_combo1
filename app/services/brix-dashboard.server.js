@@ -17,6 +17,7 @@
  */
 import crypto from 'node:crypto';
 import { teamReply, teamUpdate } from './support-chat.server';
+import { filesNote } from '../utils/support-chat.shared.js';
 
 const PREFIX = 'cartninja-chat-';
 const env = () => ({
@@ -48,10 +49,15 @@ export function verifySignature(rawBody, header) {
 // System messages are the hand-over notes ("Talk to a person", or BRIX AI passing it on).
 const WHO = { merchant: 'Merchant', ai: 'BRIX AI', system: 'Handed to the team' };
 
+// A message's words plus the files the merchant attached, each with the address the team opens it at
+// (/internal/chat/api?file=<id>, behind the team password).
+const appUrl = () => (process.env.SHOPIFY_APP_URL || '').replace(/\/+$/, '');
+const lineOf = (m) => `${m.body || ''}${filesNote(m.files, (f) => `${appUrl()}/internal/chat/api?file=${f.id}`)}`.trim();
+
 /** The chat so far, one block per message, for the ticket's first message. */
 export function transcript(messages) {
   return messages
-    .map((m) => `${m.sender === 'team' ? (m.author || 'BRIX team') : (WHO[m.sender] || m.sender)}: ${m.body}`)
+    .map((m) => `${m.sender === 'team' ? (m.author || 'BRIX team') : (WHO[m.sender] || m.sender)}: ${lineOf(m)}`)
     .join('\n\n')
     .slice(0, 19000);
 }
@@ -84,7 +90,7 @@ export function storeDetails(context, shop) {
 export function ticketText(messages, { first = false, context = null, shop = '' } = {}) {
   if (!messages.length) return '';
   if (first) return `${storeDetails(context, shop)}\n\n${transcript(messages)}`.slice(0, 19000);
-  if (messages.length === 1 && messages[0].sender === 'merchant') return messages[0].body;
+  if (messages.length === 1 && messages[0].sender === 'merchant') return lineOf(messages[0]);
   return transcript(messages);
 }
 

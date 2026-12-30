@@ -130,11 +130,11 @@ test('no dashboard key: nothing is sent and the chat works', async () => {
   assert.equal(db.t.conv[0].dash_sent_id, 0);
 });
 
-test('existing tables get the links and dash_sent_id columns once', async () => {
+test('existing tables get the links, files and dash_sent_id columns once', async () => {
   const { db, deps } = setup();
   await chat.merchantSend(SHOP, { body: 'hi' }, deps);
   assert.deepEqual(db.t.alters, [
-    'ALTER TABLE `support_chat_messages` ADD COLUMN links TEXT NULL',
+    'ALTER TABLE `support_chat_messages` ADD COLUMN links TEXT NULL, ADD COLUMN files TEXT NULL',
     'ALTER TABLE `support_chat_conversations` ADD COLUMN dash_sent_id BIGINT NOT NULL DEFAULT 0',
   ]);
 });

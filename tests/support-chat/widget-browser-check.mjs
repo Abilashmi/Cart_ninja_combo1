@@ -32,10 +32,20 @@ async function open({ settings = SETTINGS, conversation = null, messages = [], v
     const url = new URL(route.request().url());
     if (url.pathname === '/api/support-chat') {
       if (route.request().method() === 'POST') {
-        const body = JSON.parse(route.request().postData() || '{}');
+        let body;
+        let files = [];
+        if ((route.request().headers()['content-type'] || '').includes('multipart/form-data')) {
+          // A message with files: fields and file names read from the form text.
+          const raw = route.request().postData() || '';
+          body = {};
+          for (const m of raw.matchAll(/name="(\w+)"\r\n\r\n([^\r]*)\r\n--/g)) body[m[1]] = m[2];
+          files = [...raw.matchAll(/name="files"; filename="([^"]*)"/g)].map((m) => m[1]);
+          body.files = files;
+        } else body = JSON.parse(route.request().postData() || '{}');
         server.posts.push(body);
         if (body.intent === 'send') {
-          const message = { id: ++server.nextId, sender: 'merchant', author: '', body: body.body, at: '2026-11-13 10:00:00' };
+          const message = { id: ++server.nextId, sender: 'merchant', author: '', body: body.body, at: '2026-11-13 10:00:00',
+            ...(files.length ? { files: files.map((name, i) => ({ id: `${String(server.nextId).padStart(2, '0')}${i}`.padEnd(24, 'a'), name, mime: name.endsWith('.pdf') ? 'application/pdf' : 'image/png', size: 2048 })) } : {}) };
           server.messages.push(message);
           server.conversation = server.conversation || { id: 1, status: 'open', needsTeam: false, unread: 0 };
           // BRIX AI answers a moment later.
@@ -50,6 +60,10 @@ async function open({ settings = SETTINGS, conversation = null, messages = [], v
         }
         if (body.intent === 'read') { server.conversation = { ...server.conversation, unread: 0 }; }
         return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ success: true }) });
+      }
+      if (url.searchParams.get('file')) {
+        server.fileGets = (server.fileGets || 0) + 1;
+        return route.fulfill({ contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64') });
       }
       const after = Number(url.searchParams.get('after')) || 0;
       return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ success: true, settings: server.settings, conversation: server.conversation, messages: server.messages.filter((m) => m.id > after) }) });
@@ -101,6 +115,44 @@ async function open({ settings = SETTINGS, conversation = null, messages = [], v
   await page.close();
 }
 
+// 1a) Attaching files: chips, paste, wrong type / too big, a message of only files, thumbnails and PDF links.
+{
+  const { page, errors, server } = await open();
+  await page.getByRole('button', { name: 'Chat with us' }).click();
+  await page.locator('.bxsc').waitFor();
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  check('send is off with nothing typed and no files', await page.locator('.bxsc-send').isDisabled());
+  await page.setInputFiles('.bxsc input[type=file]', [{ name: 'logo.svg', mimeType: 'image/svg+xml', buffer: Buffer.from('<svg/>') }]);
+  check('an SVG is refused with the reason', (await page.locator('.bxsc-err').innerText()).includes('Only PNG, JPG, WebP, GIF or PDF'));
+  await page.setInputFiles('.bxsc input[type=file]', [{ name: 'huge.png', mimeType: 'image/png', buffer: Buffer.alloc(6 * 1024 * 1024) }]);
+  check('a 6 MB file is refused with the reason', (await page.locator('.bxsc-err').innerText()).includes('"huge.png" is too large. Files can be up to 5 MB.'));
+  await page.setInputFiles('.bxsc input[type=file]', [{ name: 'Screen shot.png', mimeType: 'image/png', buffer: png }, { name: 'bill.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4') }]);
+  check('two chips show, send turns on with no text', (await page.locator('.bxsc-chip').count()) === 2 && !(await page.locator('.bxsc-send').isDisabled()));
+  await page.getByRole('button', { name: 'Remove bill.pdf' }).click();
+  check('a chip can be removed', (await page.locator('.bxsc-chip').count()) === 1);
+  // Paste a screenshot from the clipboard into the box.
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], 'pasted.png', { type: 'image/png' }));
+    document.querySelector('.bxsc textarea').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  });
+  check('pasting an image attaches it', (await page.locator('.bxsc-chip').count()) === 2);
+  await page.setInputFiles('.bxsc input[type=file]', [{ name: 'c.png', mimeType: 'image/png', buffer: png }, { name: 'd.png', mimeType: 'image/png', buffer: png }]);
+  check('a 4th file is refused', (await page.locator('.bxsc-chip').count()) === 3 && (await page.locator('.bxsc-err').innerText()).includes('up to 3 files'));
+  await page.getByRole('button', { name: 'Remove d.png' }).count();
+  await page.getByRole('button', { name: 'Remove c.png' }).click();
+  await page.locator('.bxsc-send').click();
+  await page.locator('.bxsc-msg.me .bxsc-img img').first().waitFor();
+  const sent = server.posts.find((p) => p.intent === 'send');
+  check('a message of only files is sent as a form with the files', sent && sent.body === '' && sent.files.join('|') === 'Screen shot.png|pasted.png', JSON.stringify(sent));
+  check('chips are cleared after sending', (await page.locator('.bxsc-chip').count()) === 0);
+  check('the picture shows as a thumbnail loaded with the store\'s own request', server.fileGets >= 1 && (await page.locator('.bxsc-msg.me .bxsc-img img').first().evaluate((i) => i.naturalWidth)) === 1);
+  check('no empty text bubble for a file-only message', (await page.locator('.bxsc-msg.me p').count()) === 0);
+  await page.screenshot({ path: path.join(shotDir, 'desktop-files.png') });
+  check('no page errors (files)', errors.length === 0, errors.join(' | '));
+  await page.close();
+}
+
 // 1b) The bubble's × hides it for good (this browser); the round button stays.
 {
   const { page, errors } = await open();
@@ -119,13 +171,15 @@ async function open({ settings = SETTINGS, conversation = null, messages = [], v
     conversation: { id: 1, status: 'open', needsTeam: false, unread: 2 },
     messages: [
       { id: 1, sender: 'merchant', author: '', body: 'COD button missing', at: '2026-11-13 09:00:00' },
-      { id: 2, sender: 'team', author: 'Priya', body: 'Hi, I fixed it. Please refresh.', at: '2026-11-13 09:10:00' },
+      { id: 2, sender: 'team', author: 'Priya', body: 'Hi, I fixed it. Please refresh.', at: '2026-11-13 09:10:00', files: [{ id: 'e'.repeat(24), name: 'steps.pdf', mime: 'application/pdf', size: 2048 }, { id: 'f'.repeat(24), name: 'where.png', mime: 'image/png', size: 100 }] },
     ],
   });
   check('unread badge shows 2', (await page.locator('.bxsc-badge').innerText()).trim() === '2');
   await page.locator('.bxsc-launch').click();
   await page.locator('.bxsc-msg.team').waitFor();
   check('team replies show the person\'s name', (await page.locator('.bxsc-msg.team span').innerText()).includes('Priya'));
+  await page.locator('.bxsc-msg.team .bxsc-img img').waitFor();
+  check('a team reply\'s files show: the picture as a thumbnail, the PDF as a download button with its size', (await page.locator('.bxsc-msg.team .bxsc-doc').innerText()) === 'steps.pdf · 2 KB' && (await page.locator('.bxsc-msg.team .bxsc-img img').evaluate((i) => i.naturalWidth)) === 1);
   await page.waitForTimeout(300);
   check('opening marks it read', server.posts.some((p) => p.intent === 'read'));
   check('no page errors (unread)', errors.length === 0, errors.join(' | '));

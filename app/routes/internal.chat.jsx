@@ -31,7 +31,7 @@ export async function loader({ request }) {
   if (!(await isSignedIn(request))) return html(loginPage());
   const nonce = crypto.randomBytes(16).toString('base64');
   return html(supportChatPanel(nonce), 200, {
-    'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+    'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
   });
 }
 

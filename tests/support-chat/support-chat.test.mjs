@@ -110,3 +110,128 @@ test('refused: an empty message, the chat switched off; AI off = no AI answer', 
   assert.equal(view.settings.enabled, false);
   assert.equal(view.conversation, null);
 });
+
+// ---------- attached files ----------
+const fs = await import('node:fs');
+const os = await import('node:os');
+const path = await import('node:path');
+const PNG = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(24)]);
+const PDF = Buffer.from('%PDF-1.4 test');
+const filesDeps = (db, llm, dir) => ({ ...deps(db, llm), filesDir: dir });
+const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'bxsc-files-'));
+
+test('files: the type comes from the first bytes, names are made safe', () => {
+  const { sniffFileType, cleanFileName, cleanFileList, filesNote } = shared;
+  assert.equal(sniffFileType(PNG), 'image/png');
+  assert.equal(sniffFileType(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), 'image/jpeg');
+  assert.equal(sniffFileType(Buffer.from('GIF89a....')), 'image/gif');
+  assert.equal(sniffFileType(Buffer.from('RIFF....WEBPVP8 ')), 'image/webp');
+  assert.equal(sniffFileType(PDF), 'application/pdf');
+  for (const bad of ['<svg xmlns="http://www.w3.org/2000/svg">', '<html><script>', '<?php echo 1;', 'PK\x03\x04', '', 'RIFF....WAVEfmt ']) {
+    assert.equal(sniffFileType(Buffer.from(bad, 'latin1')), null, bad);
+  }
+  assert.equal(cleanFileName('../../etc/pass wd<b>.php', 'png'), 'pass wdb.png');
+  assert.equal(cleanFileName('C:\\Users\\me\\Screenshot 1.PNG', 'png'), 'Screenshot 1.png');
+  assert.equal(cleanFileName('...', 'pdf'), 'file.pdf');
+  assert.equal(cleanFileName('बिल.pdf', 'pdf'), 'बिल.pdf');
+  assert.equal(cleanFileName(`${'a'.repeat(300)}.png`, 'png').length, 64);
+  const ok = { id: 'a'.repeat(24), name: 'x.png', mime: 'image/png', size: 3 };
+  assert.deepEqual(cleanFileList(JSON.stringify([ok, { ...ok, id: '../../x' }, { ...ok, mime: 'text/html' }])), [ok]);
+  assert.deepEqual(cleanFileList('nope'), []);
+  assert.equal(filesNote([ok]), '\n[Attached: x.png]');
+  assert.equal(filesNote([ok], (f) => `https://t/${f.id}`), `\n[Attached: x.png (https://t/${'a'.repeat(24)})]`);
+  assert.equal(filesNote([]), '');
+});
+
+test('files: a message of only a picture is saved, shown, read back and told to the AI', async () => {
+  const db = fakeDb();
+  const dir = tmpDir();
+  const prompts = [];
+  const llm = async (m) => { prompts.push(m); return '[TEAM] The team will look at your screenshot.'; };
+  const d = filesDeps(db, llm, dir);
+  const sent = await chat.merchantSend(SHOP, { body: '', files: [{ name: 'Screen shot.PNG', bytes: PNG }, { name: 'bill.pdf', bytes: PDF }] }, d);
+  assert.equal(sent.message.body, '');
+  assert.deepEqual(sent.message.files.map((f) => [f.name, f.mime]), [['Screen shot.png', 'image/png'], ['bill.pdf', 'application/pdf']]);
+  const conv = await chat.findConversation(SHOP, d);
+  assert.equal(conv.lastPreview, 'Sent a file');
+  assert.equal(fs.readdirSync(path.join(dir, String(conv.id))).length, 2);
+  const view = await chat.getMerchantChat(SHOP, {}, d);
+  assert.deepEqual(view.messages[0].files, sent.message.files, 'the widget gets the file list');
+  await chat.aiAnswer(SHOP, d);
+  assert.equal(prompts[0].at(-1).content, '[Attached: Screen shot.png, bill.pdf]', 'the AI is told which files came');
+  const got = await chat.readChatFile(SHOP, sent.message.files[0].id, d);
+  assert.ok(got && got.bytes.equals(PNG) && got.file.mime === 'image/png', 'the store reads its own file');
+  assert.equal(await chat.readChatFile('other.myshopify.com', sent.message.files[0].id, d), null, 'another store cannot');
+  assert.ok(await chat.readChatFile(null, sent.message.files[1].id, d), 'the team can read any');
+  assert.equal(await chat.readChatFile(SHOP, '../../etc/passwd', d), null);
+  assert.equal(await chat.readChatFile(SHOP, 'b'.repeat(24), d), null);
+  const { fileResponse } = await import('../../app/services/support-chat-files.server.js');
+  const png = fileResponse(got.file, got.bytes);
+  assert.equal(png.headers.get('content-type'), 'image/png');
+  assert.match(png.headers.get('content-disposition'), /^inline/);
+  assert.equal(png.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(png.headers.get('content-security-policy'), /sandbox/);
+  assert.match(fileResponse(sent.message.files[1], PDF).headers.get('content-disposition'), /^attachment/);
+});
+
+test('files: bad files are refused and nothing is kept', async () => {
+  const db = fakeDb();
+  const dir = tmpDir();
+  const d = filesDeps(db, async () => null, dir);
+  const refused = async (files, body = 'hi') => chat.merchantSend(SHOP, { body, files }, d).then(() => null, (e) => e);
+  assert.match((await refused([{ name: 'x.png', bytes: Buffer.from('<?php system($_GET[1]);') }])).message, /Only PNG/);
+  assert.equal((await refused([{ name: 'x.svg', bytes: Buffer.from('<svg onload="alert(1)"/>') }])).code, 'file');
+  assert.match((await refused(Array.from({ length: 4 }, () => ({ name: 'a.png', bytes: PNG })))).message, /up to 3/);
+  assert.match((await refused([{ name: 'big.png', bytes: Buffer.concat([PNG, Buffer.alloc(shared.CHAT_FILE_BYTES)]) }])).message, /too large/);
+  assert.equal((await refused([], '  ')).code, 'empty', 'nothing to send is still refused');
+  assert.equal(db.t.msgs.length, 0);
+  assert.deepEqual(fs.readdirSync(dir), [], 'refused uploads leave nothing on disk');
+  // The message can't be saved: the files already written are removed again.
+  const broken = { ...db, async execute(sql, p) { if (sql.startsWith('INSERT INTO support_chat_messages')) throw new Error('db down'); return db.execute(sql, p); } };
+  await assert.rejects(chat.merchantSend(SHOP, { body: '', files: [{ name: 'a.png', bytes: PNG }] }, { ...d, db: broken }), /db down/);
+  const left = fs.readdirSync(dir).flatMap((c) => fs.readdirSync(path.join(dir, c)));
+  assert.deepEqual(left, []);
+});
+
+test('files: the dashboard ticket names them with the team\'s address', async () => {
+  const { ticketText } = await import('../../app/services/brix-dashboard.server.js');
+  process.env.SHOPIFY_APP_URL = 'https://app.example/';
+  const id = 'c'.repeat(24);
+  const m = { sender: 'merchant', body: '', files: [{ id, name: 'shot.png', mime: 'image/png', size: 5 }] };
+  assert.equal(ticketText([m]), `[Attached: shot.png (https://app.example/internal/chat/api?file=${id})]`);
+  assert.match(ticketText([{ ...m, body: 'See this' }, { sender: 'ai', body: 'Looking' }]), /Merchant: See this\n\[Attached: shot\.png \(https:\/\/app\.example\/internal\/chat\/api\?file=/);
+  delete process.env.SHOPIFY_APP_URL;
+});
+
+test('files: shop/redact removes the store\'s files from disk, and only that store\'s', async () => {
+  const db = fakeDb();
+  const dir = tmpDir();
+  const d = filesDeps(db, async () => null, dir);
+  await chat.merchantSend(SHOP, { body: '', files: [{ name: 'a.png', bytes: PNG }] }, d);
+  await chat.merchantSend('other.myshopify.com', { body: '', files: [{ name: 'b.png', bytes: PNG }] }, d);
+  assert.equal(fs.readdirSync(dir).length, 2);
+  assert.equal(await chat.eraseChatFiles(SHOP, d), true);
+  assert.equal(fs.readdirSync(dir).length, 1, 'only the other store\'s folder is left');
+  assert.equal(await chat.eraseChatFiles('nobody.myshopify.com', d), true, 'a store with no chat is fine');
+  assert.equal(await chat.eraseChatFiles(SHOP, { ...d, db: { execute: async () => { throw new Error('db down'); } } }), false, 'a failure is reported, never thrown');
+});
+
+test('files: a team reply can carry files and the store can open them', async () => {
+  const db = fakeDb();
+  const dir = tmpDir();
+  const d = filesDeps(db, async () => null, dir);
+  await chat.merchantSend(SHOP, { body: 'help' }, d);
+  const conv = await chat.findConversation(SHOP, d);
+  const reply = await chat.teamReply(conv.id, { body: '', author: 'Priya', files: [{ name: 'fix steps.PDF', bytes: PDF }] }, d);
+  assert.equal(reply.sender, 'team');
+  assert.deepEqual(reply.files.map((f) => [f.name, f.mime]), [['fix steps.pdf', 'application/pdf']]);
+  const view = await chat.getMerchantChat(SHOP, {}, d);
+  assert.deepEqual(view.messages.at(-1).files, reply.files, 'the widget gets the team file list');
+  assert.equal(view.conversation.unread, 1, 'the store sees it as new');
+  const got = await chat.readChatFile(SHOP, reply.files[0].id, d);
+  assert.ok(got && got.bytes.equals(PDF), 'the store can open the team file');
+  assert.equal(await chat.readChatFile('other.myshopify.com', reply.files[0].id, d), null, 'another store cannot');
+  await assert.rejects(chat.teamReply(conv.id, { body: ' ', files: [] }, d), /Write a reply/);
+  await assert.rejects(chat.teamReply(conv.id, { body: 'x', files: [{ name: 'a.svg', bytes: Buffer.from('<svg/>') }] }, d), /Only PNG/);
+  assert.equal(db.t.msgs.filter((m) => m.sender === 'team').length, 1, 'refused files leave no message');
+});

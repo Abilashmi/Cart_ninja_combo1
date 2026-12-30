@@ -19,8 +19,9 @@ import { callLlm } from './ai-llm.server';
 import { SUPPORT_GUIDE } from './support-chat-knowledge';
 import { dashboardEnabled, forwardChat, ticketText } from './brix-dashboard.server';
 import {
-  DEFAULT_CHAT_SETTINGS, cleanLinks, cleanMessage, publicChatSettings, sanitizeChatSettings, teamOnline,
+  DEFAULT_CHAT_SETTINGS, cleanFileList, cleanLinks, cleanMessage, filesNote, publicChatSettings, sanitizeChatSettings, teamOnline,
 } from '../utils/support-chat.shared.js';
+import { checkUploads, deleteChatDir, deleteFiles, readFile, saveFiles } from './support-chat-files.server';
 
 export const AI_AUTHOR = 'BRIX AI';
 const TEAM_MARK = /^\s*\[TEAM\]\s*/i;
@@ -100,6 +101,7 @@ async function ensureTables(db) {
     author VARCHAR(80) NOT NULL DEFAULT '',
     body TEXT NOT NULL,
     links TEXT NULL,
+    files TEXT NULL,
     created_at DATETIME NOT NULL,
     PRIMARY KEY (id),
     KEY idx_conv (conversation_id, id)
@@ -113,7 +115,7 @@ async function ensureTables(db) {
   // Columns added after the tables first went live. information_schema takes
   // no table lock, so the usual path is one SELECT and no ALTER
   // (see ensureColumns in cart-config-writes.server.js for why that matters).
-  await addMissingColumns(db, 'support_chat_messages', [['links', 'links TEXT NULL']]);
+  await addMissingColumns(db, 'support_chat_messages', [['links', 'links TEXT NULL'], ['files', 'files TEXT NULL']]);
   await addMissingColumns(db, 'support_chat_conversations', [['dash_sent_id', 'dash_sent_id BIGINT NOT NULL DEFAULT 0']]);
   ensured.add(db);
 }
@@ -176,12 +178,15 @@ function conversationOut(row) {
   };
 }
 
-// `links` (a team reply's buttons) only when there are some, so other messages keep their shape.
+// `links` (a team reply's buttons) and `files` (what the merchant attached: { id, name, mime, size })
+// only when there are some, so other messages keep their shape.
 function messageOut(row) {
   const links = row.links ? cleanLinks(parse(row.links, [])) : [];
+  const files = row.files ? cleanFileList(row.files) : [];
   return {
     id: Number(row.id), sender: row.sender, author: row.author || '', body: row.body, at: String(row.created_at),
     ...(links.length ? { links } : {}),
+    ...(files.length ? { files } : {}),
   };
 }
 
@@ -189,6 +194,18 @@ export async function findConversation(shop, deps) {
   const { db } = resolve(deps);
   await ensureTables(db);
   return conversationOut(rowsOf(await db.execute('SELECT * FROM support_chat_conversations WHERE shop = ? LIMIT 1', [shop]))[0]);
+}
+
+/** shop/redact: deletes the files this store attached in its chat. Never throws (the rows go with the PHP erase). */
+export async function eraseChatFiles(shop, deps) {
+  try {
+    const conv = await findConversation(shop, deps);
+    if (conv) await deleteChatDir(conv.id, deps);
+    return true;
+  } catch (e) {
+    console.error('[compliance] support chat files not erased:', e?.message || e);
+    return false;
+  }
 }
 
 export async function getConversation(id, deps) {
@@ -212,31 +229,31 @@ export async function listMessages(conversationId, { after = 0 } = {}, deps) {
   const from = Number(after) || 0;
   if (from > 0) {
     return rowsOf(await db.execute(
-      'SELECT id, sender, author, body, links, created_at FROM support_chat_messages WHERE conversation_id = ? AND id > ? ORDER BY id ASC LIMIT 200',
+      'SELECT id, sender, author, body, links, files, created_at FROM support_chat_messages WHERE conversation_id = ? AND id > ? ORDER BY id ASC LIMIT 200',
       [conversationId, from],
     )).map(messageOut);
   }
   return rowsOf(await db.execute(
-    'SELECT id, sender, author, body, links, created_at FROM support_chat_messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 150',
+    'SELECT id, sender, author, body, links, files, created_at FROM support_chat_messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 150',
     [conversationId],
   )).map(messageOut).reverse();
 }
 
-async function addMessage(conv, sender, body, author, deps, links = []) {
+async function addMessage(conv, sender, body, author, deps, links = [], files = []) {
   const { db, now } = resolve(deps);
   const at = sqlTime(now());
   const [res] = await db.execute(
-    'INSERT INTO support_chat_messages (conversation_id, sender, author, body, created_at, links) VALUES (?, ?, ?, ?, ?, ?)',
-    [conv.id, sender, author || '', body, at, links.length ? JSON.stringify(links) : null],
+    'INSERT INTO support_chat_messages (conversation_id, sender, author, body, created_at, links, files) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [conv.id, sender, author || '', body, at, links.length ? JSON.stringify(links) : null, files.length ? JSON.stringify(files) : null],
   );
   const fromMerchant = sender === 'merchant';
   await db.execute(
     `UPDATE support_chat_conversations SET last_message_at = ?, last_preview = ?,
       unread_team = unread_team + ?, unread_merchant = unread_merchant + ?${fromMerchant ? ", status = 'open'" : ''}
      WHERE id = ?`,
-    [at, body.slice(0, 200), fromMerchant ? 1 : 0, fromMerchant ? 0 : 1, conv.id],
+    [at, (body || (files.length ? 'Sent a file' : '')).slice(0, 200), fromMerchant ? 1 : 0, fromMerchant ? 0 : 1, conv.id],
   );
-  return { id: Number(res?.insertId) || null, sender, author: author || '', body, at, ...(links.length ? { links } : {}) };
+  return { id: Number(res?.insertId) || null, sender, author: author || '', body, at, ...(links.length ? { links } : {}), ...(files.length ? { files } : {}) };
 }
 
 async function setFlags(id, flags, deps) {
@@ -279,17 +296,27 @@ export async function contextIsStale(shop, deps) {
  * The merchant's message. `context` (optional) = what the team sees about the
  * store (plan, page, app embed, features on...). Returns { message, aiWillAnswer }.
  */
-export async function merchantSend(shop, { body, context = null } = {}, deps) {
+export async function merchantSend(shop, { body, context = null, files = [] } = {}, deps) {
   const { db, now } = resolve(deps);
   const text = cleanMessage(body);
-  if (!text) throw Object.assign(new Error('Write a message first.'), { code: 'empty' });
+  // A message may be only files ([{ name, bytes }], checked here); otherwise it needs words.
+  const uploads = checkUploads(files);
+  if (!text && !uploads.length) throw Object.assign(new Error('Write a message first.'), { code: 'empty' });
   const settings = await getChatSettings(deps);
   if (!settings.enabled) throw Object.assign(new Error('Chat is switched off.'), { code: 'off' });
   const conv = await ensureConversation(shop, deps);
   if (context && typeof context === 'object') {
     await db.execute('UPDATE support_chat_conversations SET context = ?, context_at = ? WHERE id = ?', [JSON.stringify(context).slice(0, 20000), sqlTime(now()), conv.id]);
   }
-  const message = await addMessage(conv, 'merchant', text, '', deps);
+  let saved = [];
+  if (uploads.length) saved = await saveFiles(conv.id, uploads, deps);
+  let message;
+  try {
+    message = await addMessage(conv, 'merchant', text, '', deps, [], saved);
+  } catch (e) {
+    await deleteFiles(conv.id, saved, deps);
+    throw e;
+  }
   const aiWillAnswer = settings.aiEnabled && !conv.aiPaused;
   // Every message goes to the dashboard ticket, whoever answers it.
   sendToTicket(conv.id, deps);
@@ -338,7 +365,8 @@ ${contextSummary(context) ? `\nAbout this store:\n${contextSummary(context)}` : 
   const turns = messages
     .filter((m) => m.sender === 'merchant' || m.sender === 'ai' || m.sender === 'team')
     .slice(-12)
-    .map((m) => ({ role: m.sender === 'merchant' ? 'user' : 'assistant', content: m.body }));
+    // The AI can't open files: it is told which ones came, so it can ask the team to look.
+    .map((m) => ({ role: m.sender === 'merchant' ? 'user' : 'assistant', content: `${m.body}${filesNote(m.files)}`.trim() || '(sent a file)' }));
   return [{ role: 'system', content: system }, ...turns];
 }
 
@@ -391,6 +419,25 @@ export async function aiAnswer(shop, deps) {
   return answer;
 }
 
+/* ---------- attached files ---------- */
+
+/**
+ * A file attached in a chat, with its bytes: { file, bytes } or null. `shop` = the store whose chat it
+ * is (the merchant side: only its own files); null = any store (the team's panel).
+ */
+export async function readChatFile(shop, fileId, deps) {
+  if (!/^[a-f0-9]{24}$/.test(String(fileId))) return null;
+  const { db } = resolve(deps);
+  await ensureTables(db);
+  const like = `%"id":"${fileId}"%`;
+  const row = rowsOf(shop
+    ? await db.execute('SELECT m.conversation_id, m.files FROM support_chat_messages m JOIN support_chat_conversations c ON c.id = m.conversation_id WHERE c.shop = ? AND m.files LIKE ? LIMIT 1', [shop, like])
+    : await db.execute('SELECT m.conversation_id, m.files FROM support_chat_messages m WHERE m.files LIKE ? LIMIT 1', [like]))[0];
+  const file = row ? cleanFileList(row.files).find((f) => f.id === fileId) : null;
+  const bytes = file ? await readFile(row.conversation_id, file, deps) : null;
+  return bytes ? { file, bytes } : null;
+}
+
 /* ---------- team side (/internal/chat) ---------- */
 
 const FILTERS = {
@@ -420,12 +467,21 @@ export async function listConversations({ filter = 'waiting', q = '' } = {}, dep
  * A team reply: posted as `author`, the AI stops in this chat, read by the
  * team. `links` = buttons under it ([{ label, url }], cleaned by cleanLinks).
  */
-export async function teamReply(id, { body, author, links }, deps) {
+export async function teamReply(id, { body, author, links, files = [] }, deps) {
   const conv = await getConversation(id, deps);
   if (!conv) throw Object.assign(new Error('Chat not found.'), { code: 'not_found' });
   const text = cleanMessage(body);
-  if (!text) throw Object.assign(new Error('Write a reply first.'), { code: 'empty' });
-  const message = await addMessage(conv, 'team', text, String(author || 'BRIX team').trim().slice(0, 80) || 'BRIX team', deps, cleanLinks(links));
+  // A reply may be only files ([{ name, bytes }], same rules as the merchant's).
+  const uploads = checkUploads(files);
+  if (!text && !uploads.length) throw Object.assign(new Error('Write a reply first.'), { code: 'empty' });
+  const saved = uploads.length ? await saveFiles(conv.id, uploads, deps) : [];
+  let message;
+  try {
+    message = await addMessage(conv, 'team', text, String(author || 'BRIX team').trim().slice(0, 80) || 'BRIX team', deps, cleanLinks(links), saved);
+  } catch (e) {
+    await deleteFiles(conv.id, saved, deps);
+    throw e;
+  }
   await setFlags(conv.id, { aiPaused: true, needsTeam: false, unreadTeam: 0, status: 'open' }, deps);
   return message;
 }

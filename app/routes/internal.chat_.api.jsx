@@ -4,12 +4,15 @@
 // GET  ?list=1&filter=waiting|open|closed|all&q=  = the inbox
 // GET  ?id=<chat>&after=<message id>             = one chat + its new messages
 // GET  ?settings=1                               = the chat settings
-// POST { intent: 'reply', id, body, author } | { intent: 'update', id, status?, aiPaused?, read? }
+// GET  ?file=<id>                                = a file the merchant attached
+// POST { intent: 'reply', id, body, author } (JSON, or a multipart form with up to 3 `files`) | { intent: 'update', id, status?, aiPaused?, read? }
 //      | { intent: 'settings', settings }
 import { internalEnabled, isSignedIn } from '../utils/internal-auth.server';
+import { fileLinkFallback } from '../utils/internal-file-link.server';
 import {
-  getChatSettings, getConversation, listConversations, listMessages, saveChatSettings, teamReply, teamUpdate,
+  getChatSettings, getConversation, listConversations, listMessages, readChatFile, saveChatSettings, teamReply, teamUpdate,
 } from '../services/support-chat.server';
+import { fileResponse, readRequest } from '../services/support-chat-files.server';
 import { teamOnline } from '../utils/support-chat.shared.js';
 
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' } });
@@ -21,10 +24,14 @@ async function guard(request) {
 }
 
 export async function loader({ request }) {
-  const denied = await guard(request);
-  if (denied) return denied;
   const url = new URL(request.url);
+  const denied = await guard(request);
+  if (denied) return (url.searchParams.get('file') && denied.status === 401 && fileLinkFallback(request, url)) || denied;
   try {
+    if (url.searchParams.get('file')) {
+      const found = await readChatFile(null, url.searchParams.get('file'));
+      return found ? fileResponse(found.file, found.bytes, { 'X-Robots-Tag': 'noindex' }) : json({ success: false, error: 'File not found.' }, 404);
+    }
     if (url.searchParams.get('settings')) {
       const settings = await getChatSettings();
       return json({ success: true, settings, online: teamOnline(settings) });
@@ -46,14 +53,21 @@ export async function loader({ request }) {
 export async function action({ request }) {
   const denied = await guard(request);
   if (denied) return denied;
-  const body = await request.json().catch(() => ({}));
+  // JSON, or a multipart form for a reply with files.
+  let body;
+  let files;
   try {
-    if (body.intent === 'reply') return json({ success: true, message: await teamReply(body.id, { body: body.body, author: body.author }) });
+    ({ body, files } = await readRequest(request));
+  } catch (e) {
+    return json({ success: false, error: e.message }, 400);
+  }
+  try {
+    if (body.intent === 'reply') return json({ success: true, message: await teamReply(Number(body.id), { body: body.body, author: body.author, files }) });
     if (body.intent === 'update') return json({ success: true, conversation: await teamUpdate(body.id, body) });
     if (body.intent === 'settings') return json({ success: true, settings: await saveChatSettings(body.settings) });
     return json({ success: false, error: 'Unknown request.' }, 400);
   } catch (e) {
-    if (e.code === 'empty' || e.code === 'not_found') return json({ success: false, error: e.message }, 400);
+    if (e.code === 'empty' || e.code === 'not_found' || e.code === 'file') return json({ success: false, error: e.message }, 400);
     console.error('[internal chat] action failed:', e.message);
     return json({ success: false, error: 'Could not save. Try again.' }, 500);
   }

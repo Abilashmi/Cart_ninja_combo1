@@ -57,3 +57,6 @@ dev.log
 
 # Real secrets live only on the server (template: php_backend/.htaccess.example)
 php_backend/.htaccess
+
+# Support chat attachments in development (Fly uses /data/support-files)
+/.support-files
