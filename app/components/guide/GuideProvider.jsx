@@ -383,8 +383,10 @@ export function GuideProvider({ initialState, children }) {
   // Guide closed: the pill at the bottom brings it back.
   const pillVisible = started && state.collapsed && !questionsVisible;
 
-  // Pages' own older tours stay off while the guide walks through their feature.
-  setGuideActiveModule(running ? state.current.module : null);
+  // Pages' own older tours stay off while the guide walks through their feature
+  // on screen. Not while it's closed to the pill or paused: it used to keep the
+  // claim then, and Build a Combo's "Take the setup tour" did nothing.
+  setGuideActiveModule(spotlightOn ? state.current.module : null);
 
   const value = useMemo(() => ({
     state, stored, modulesStatus, existing, verify, saveError, onHome, running, panelVisible, pillVisible, spotlightOn, questionsVisible, editing, questionsMode, embeds,

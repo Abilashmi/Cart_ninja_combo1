@@ -539,6 +539,15 @@ export default function CodCustomizePage() {
   const showSurface = (id) => { setSurface(id); if (id === 'sheet') setLoader(true); };
 
   const set = (key) => (value) => setForm((f) => ({ ...f, [key]: value }));
+  // The below-minimum message only shows on a cart under the minimum, and the
+  // preview's sample cart is kept above it: while the message is edited, the
+  // preview shows the cart drawer with a cart under the minimum instead.
+  const showBelowMin = () => {
+    const min = Number(preview?.minOrder) || 0;
+    if (min <= 0) return;
+    if (surface !== 'drawer') showSurface('drawer');
+    setCart((c) => (c < min ? c : (min >= 100 ? Math.floor((min * 0.6) / 50) * 50 : Math.max(1, Math.floor(min / 2)))));
+  };
   const setPP = usePaymentSetter(setForm);
   // Latest known state of the prepaid discount in Shopify: from this page's last save, else from the loader.
   const prepaidStatus = (fetcher.data?.success && fetcher.data.prepaid) || data.prepaidStatus;
@@ -685,7 +694,8 @@ export default function CodCustomizePage() {
                   <TextField
                     label="Message below the minimum"
                     value={form.belowMinText}
-                    onChange={set('belowMinText')}
+                    onChange={(v) => { set('belowMinText')(v); showBelowMin(); }}
+                    onFocus={showBelowMin}
                     placeholder="Available on orders from {amount}"
                     maxLength={80}
                     autoComplete="off"

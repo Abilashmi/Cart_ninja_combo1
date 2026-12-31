@@ -73,6 +73,7 @@ import Home from '${abs('app/routes/app._index.jsx')}';
 import CodCustomize from '${abs('app/routes/app.cod_.customize.jsx')}';
 import CartEditorPage from '${abs('app/components/CartEditorPage.jsx')}';
 import NewPack from '${abs('app/routes/app.packs.new.jsx')}';
+import BundlesDashboard from '${abs('app/routes/app.bundles._index.jsx')}';
 import { sanitizeCodSettings } from '${abs('app/utils/cod.shared.js')}';
 
 // The app shell's part of routes/app.jsx.
@@ -99,6 +100,7 @@ const router = createBrowserRouter([{
       return { success: true, settings: sanitizeCodSettings(body.settings) };
     } },
     { path: 'cartdrawer', Component: CartEditorPage, loader: () => window.__CART__, action: async () => ({ success: true }) },
+    { path: 'bundles', Component: BundlesDashboard, loader: () => ({ templateCount: 1, publishedCount: 0, publishedPages: [], templates: [{ id: 5, title: 'Festive Box', active: true, createdAt: '2026-12-01T10:00:00Z', config: { layout: 'layout7' } }], shop: 'demo.myshopify.com', discounts: [], totalConversions: 0, totalRevenue: 0, showEmbedWarning: false, embedEditorUrl: '#' }) },
     { path: 'packs/new', Component: NewPack, loader: () => ({ shop: 'demo.myshopify.com', planState: 'enabled', currency: { code: 'INR', locale: 'en-IN', symbol: '₹' } }) },
     { path: '*', Component: Stand },
   ],
@@ -589,6 +591,32 @@ resetServer({ state: applyGuidePatch(null, { status: 'active', payment: 'postpai
   await settle(page);
   const pos = await page.evaluate(() => getComputedStyle(document.querySelector('[data-guide-aside]') || document.querySelector('[data-guide-pill]')).position);
   check('narrow frame: the panel floats on the right and can fold away', pos === 'fixed');
+  await ctx.close();
+}
+
+/* Build a Combo's own "Take the setup tour" while the guide is on Build a Combo ── */
+// The guide closed to its pill still claimed Build a Combo, so the button did nothing.
+resetServer({ state: applyGuidePatch(null, { status: 'active', payment: 'prepaid', modules: ['combo'], current: { module: 'combo', step: 0 }, collapsed: true }) });
+{
+  const { ctx, page } = await open('/app/bundles');
+  await page.getByTestId('combo-take-tour').waitFor();
+  await page.evaluate(() => localStorage.setItem('cn_combo_tour_v1:demo.myshopify.com', JSON.stringify({ status: 'done', step: 7 })));
+  await page.getByTestId('combo-take-tour').click();
+  const shown = await page.getByText('Start by creating a template').waitFor({ timeout: 3000 }).then(() => true).catch(() => false);
+  check('combo tour: "Take the setup tour" starts it while the guide is closed to its pill', shown && (await page.locator('[data-guide-pill]').count()) === 1);
+  await ctx.close();
+}
+resetServer({ state: applyGuidePatch(null, { status: 'active', payment: 'prepaid', modules: ['combo'], current: { module: 'combo', step: 0 } }) });
+{
+  const { ctx, page } = await open('/app/bundles');
+  await page.getByTestId('combo-take-tour').waitFor();
+  await page.waitForSelector('[data-guide-aside]', { timeout: 5000 }).catch(() => {});
+  check('combo tour: while the guide shows Build a Combo, the page\'s own tour stays off', (await page.getByText('Start by creating a template').count()) === 0);
+  await page.getByTestId('combo-take-tour').click({ force: true });
+  const shown = await page.getByText('Start by creating a template').waitFor({ timeout: 3000 }).then(() => true).catch(() => false);
+  await settle(page, 1200);
+  check('combo tour: the button pauses the guide (panel keeps "Resume tour") and starts the tour', shown && (await page.locator('[data-guide-resume]').count()) === 1 && (await page.locator('[data-guide-ring]').count()) === 0 && server.state.status === 'paused', JSON.stringify({ shown, status: server.state.status }));
+  await shot(page, '11-combo-tour-over-guide');
   await ctx.close();
 }
 

@@ -872,6 +872,25 @@ await page.addInitScript(() => { window.__SEARCH__ = 'section=status'; });
 await page.reload();
 await page.waitForSelector('.bcz-side');
 check('A ?section= link still opens that section', (await page.locator('.bcz-row.is-open .bcz-row-l').textContent()) === 'How COD works');
+if (scenario === 'live') {
+  // The sample cart starts above a saved minimum (₹1,299 vs ₹1,000), so the
+  // below-minimum message wasn't in the preview while the merchant typed it.
+  await openSec('Eligibility');
+  await page.getByLabel('Minimum order').fill('1000');
+  await page.waitForTimeout(200);
+  const before = await page.locator('.bcz-screen').textContent();
+  check('below-min preview: a cart above the minimum shows no message', !/more for COD/.test(before) && /1,299/.test(await page.locator('.bcz-cart').textContent()));
+  await page.getByRole('button', { name: 'COD button → Cart drawer' }).click();
+  await page.waitForTimeout(250);
+  await page.getByLabel('Message below the minimum').focus();
+  await page.waitForTimeout(200);
+  check('below-min preview: focusing the message moves the sample cart under the minimum', /₹600/.test(await page.locator('.bcz-cart').textContent()), await page.locator('.bcz-cart').textContent());
+  await page.getByLabel('Message below the minimum').fill('Add {remaining} more for COD');
+  await page.waitForTimeout(250);
+  const shown = await page.locator('.bcz-screen').textContent();
+  check('below-min preview: the message shows as it is typed', /Add ₹400(\.00)? more for COD/.test(shown), shown.slice(0, 300));
+  await shot('below-min-preview');
+}
 console.log('errors:', errors.length ? errors.join('\n') : 'none');
 check('no page or console errors', errors.length === 0);
 await browser.close();

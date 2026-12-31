@@ -796,16 +796,90 @@ function draftLineItems(lines) {
 // (combo-weight.shared.js), as a line discount on the draft order.
 const numericOf = (gid) => String(gid || '').split('/').pop();
 
+/* ─────────── Packs and boxes from the Bundles, Packs & Upsells app ─────────── */
+
+// The separate BRIX Bundles, Packs & Upsells app (repo brix-bundle-packs) sells
+// Packs and weight boxes with its own checkout discounts. Their settings sit in
+// that app's own $app metafields, which this app can't read, so that app keeps
+// a copy in shop metafields any app can read: namespace brix_bundles, keys
+// packs_config / combo_weight_config = { v, discountId, config }, where config
+// is exactly what its Function reads and discountId names its discount. COD
+// prices those lines from a copy only while that discount is ACTIVE, as
+// checkout does. After that app is uninstalled Shopify deletes its discount,
+// so the copy it leaves behind is never used. Never breaks COD: if the copy
+// can't be read, those lines simply cost their plain price, as before.
+export const BUNDLES_OFFERS_NAMESPACE = 'brix_bundles';
+const NO_BUNDLES_OFFERS = Object.freeze({
+  packs: Object.freeze({ discountId: null, config: null }),
+  boxes: Object.freeze({ discountId: null, config: null }),
+});
+const BUNDLES_OFFERS_TTL_MS = 10_000;
+const bundlesOffersCache = new WeakMap(); // admin -> { at, promise }: one read per quote
+
+const sameDiscount = (a, b) => Boolean(a && b) && numericOf(a) === numericOf(b);
+
+function bundlesCopy(raw, nodes, valid) {
+  const copy = raw && typeof raw === 'object' ? raw : null;
+  const discountId = copy && typeof copy.discountId === 'string' ? copy.discountId : null;
+  if (!discountId || !copy.config || typeof copy.config !== 'object' || !valid(copy.config)) return { discountId, config: null };
+  const node = nodes.find((n) => sameDiscount(n?.id, discountId));
+  const active = node?.discount?.__typename === 'DiscountAutomaticApp' && node.discount.status === 'ACTIVE';
+  return { discountId, config: active ? copy.config : null };
+}
+
+/** The Bundles app's live Pack and box offers: { packs, boxes }, each { discountId, config|null }. */
+export function loadBundlesOffers(admin) {
+  if (!admin || typeof admin !== 'object') return Promise.resolve(NO_BUNDLES_OFFERS);
+  const cached = bundlesOffersCache.get(admin);
+  if (cached && Date.now() - cached.at < BUNDLES_OFFERS_TTL_MS) return cached.promise;
+  const promise = gql(admin, `#graphql
+    query CodBundlesOffers {
+      shop {
+        packs: metafield(namespace: "${BUNDLES_OFFERS_NAMESPACE}", key: "packs_config") { jsonValue }
+        boxes: metafield(namespace: "${BUNDLES_OFFERS_NAMESPACE}", key: "combo_weight_config") { jsonValue }
+      }
+      discountNodes(first: 100, query: "type:app") {
+        nodes { id discount { __typename ... on DiscountAutomaticApp { status } } }
+      }
+    }`).then((data) => {
+    const nodes = data?.discountNodes?.nodes || [];
+    return {
+      packs: bundlesCopy(data?.shop?.packs?.jsonValue, nodes, (c) => Boolean(c.packs) && typeof c.packs === 'object'),
+      boxes: bundlesCopy(data?.shop?.boxes?.jsonValue, nodes, (c) => Boolean(c.templates) && typeof c.templates === 'object'),
+    };
+  }).catch((error) => {
+    console.warn('[cod] Bundles app offers unavailable, those lines keep their plain price:', String(error?.message || error).slice(0, 200));
+    return NO_BUNDLES_OFFERS;
+  });
+  bundlesOffersCache.set(admin, { at: Date.now(), promise });
+  return promise;
+}
+
+// Which offer a marked line belongs to, when both apps could hold its id (each
+// numbers its own Packs and combos): the one holding it at the line's version
+// (Pack version / box pricing hash), else the first holding it (this app's own
+// first, as before the Bundles app existed). null = neither: plain price.
+function offerSourceFor(id, version, sources, versionOf) {
+  const holders = sources.filter((s) => Object.prototype.hasOwnProperty.call(s.items, id) && s.items[id]);
+  if (!holders.length) return null;
+  if (version != null && version !== '') {
+    const exact = holders.find((s) => String(versionOf(s.items[id]) ?? '') === String(version));
+    if (exact) return exact;
+  }
+  return holders[0];
+}
+
 async function loadComboWeightContext(admin) {
-  const data = await gql(admin, `#graphql
+  const [data, bundles] = await Promise.all([gql(admin, `#graphql
     query CodComboWeight {
       shop { metafield(namespace: "$app", key: "${COMBO_WEIGHT_CONFIG_KEY}") { jsonValue } }
       discountNodes(first: 100, query: "type:app") {
-        nodes { discount { __typename ... on DiscountAutomaticApp { title status } } }
+        nodes { id discount { __typename ... on DiscountAutomaticApp { title status } } }
       }
-    }`);
+    }`), loadBundlesOffers(admin)]);
+  // The Bundles app's discount has the same title: it never makes this app's own config live.
   const active = (data?.discountNodes?.nodes || []).some((n) => n.discount?.__typename === 'DiscountAutomaticApp'
-    && n.discount.title === COMBO_WEIGHT_DISCOUNT_TITLE && n.discount.status === 'ACTIVE');
+    && n.discount.title === COMBO_WEIGHT_DISCOUNT_TITLE && n.discount.status === 'ACTIVE' && !sameDiscount(n.id, bundles.boxes.discountId));
   const config = data?.shop?.metafield?.jsonValue;
   return { active, templates: config && typeof config === 'object' && config.templates && typeof config.templates === 'object' ? config.templates : null };
 }
@@ -859,26 +933,37 @@ function comboQualifies(template, variant) {
  * Shopify checkout gives. `comboWeightLive` = the shop's plan publishes
  * some box pricing (BOX_PRICING_FEATURES; the trusted config only holds the
  * templates its plan allows). Applies only while the checkout discount is ACTIVE.
+ * Boxes from the Bundles, Packs & Upsells app are priced from its copy
+ * (loadBundlesOffers) while its discount is ACTIVE; its own plan decided which
+ * boxes that copy holds, so comboWeightLive (this app's plan) doesn't apply to them.
  * Returns { byLine: Map<lineIndex, amountMinor>, titles: Map<lineIndex, title>, boxes: [...] }.
  */
 export async function comboWeightAdjustments(admin, { lines, comboWeightLive = false, currencyCode = 'INR' }) {
   const result = { byLine: new Map(), titles: new Map(), boxes: [], decimals: decimalsFor(currencyCode) };
   const marked = lines.map((line, index) => ({ line, index }))
     .filter(({ line }) => line.properties?._brix_combo_id && line.properties?._brix_combo_group);
-  if (!marked.length || !comboWeightLive) return result;
-  const { active, templates } = await loadComboWeightContext(admin);
-  if (!active || !templates) return result;
+  if (!marked.length) return result;
+  const own = comboWeightLive ? await loadComboWeightContext(admin) : { active: false, templates: null };
+  const bundles = (await loadBundlesOffers(admin)).boxes.config;
+  const sources = [
+    own.active && own.templates ? { items: own.templates } : null,
+    bundles ? { items: bundles.templates } : null,
+  ].filter(Boolean);
+  if (!sources.length) return result;
 
   const boxes = new Map();
   for (const entry of marked) {
     const comboId = String(entry.line.properties._brix_combo_id);
-    if (!Object.prototype.hasOwnProperty.call(templates, comboId)) continue;
-    const template = templates[comboId];
-    if (!template || !Array.isArray(template.tiers) || !template.tiers.length) continue;
     const key = `${comboId}:${entry.line.properties._brix_combo_group}`;
-    if (!boxes.has(key)) boxes.set(key, { comboId, template, entries: [] });
+    if (!boxes.has(key)) {
+      // One box = one source: picked by its first line's pricing version (the template's hash).
+      const source = offerSourceFor(comboId, entry.line.properties._brix_combo_version, sources, (t) => t.hash);
+      const template = source ? source.items[comboId] : null;
+      boxes.set(key, { comboId, template: template && Array.isArray(template.tiers) && template.tiers.length ? template : null, entries: [] });
+    }
     boxes.get(key).entries.push(entry);
   }
+  for (const [key, box] of boxes) if (!box.template) boxes.delete(key);
   if (!boxes.size) return result;
 
   const variants = await loadComboVariants(
@@ -927,41 +1012,57 @@ export async function comboWeightAdjustments(admin, { lines, comboWeightLive = f
 // as line discounts like the combo boxes. Only while BRIX Packs is ACTIVE in
 // Shopify, as in checkout. A Pack with no discount simply costs its price.
 async function loadPacksContext(admin) {
-  const data = await gql(admin, `#graphql
+  const [data, bundles] = await Promise.all([gql(admin, `#graphql
     query CodPacks {
       shop { metafield(namespace: "$app", key: "${PACKS_CONFIG_KEY}") { jsonValue } }
       discountNodes(first: 100, query: "type:app") {
-        nodes { discount { __typename ... on DiscountAutomaticApp { title status } } }
+        nodes { id discount { __typename ... on DiscountAutomaticApp { title status } } }
       }
-    }`);
+    }`), loadBundlesOffers(admin)]);
+  // The Bundles app's discount has the same title: it never makes this app's own config live.
   const active = (data?.discountNodes?.nodes || []).some((n) => n.discount?.__typename === 'DiscountAutomaticApp'
-    && n.discount.title === PACKS_DISCOUNT_TITLE && n.discount.status === 'ACTIVE');
+    && n.discount.title === PACKS_DISCOUNT_TITLE && n.discount.status === 'ACTIVE' && !sameDiscount(n.id, bundles.packs.discountId));
   const config = data?.shop?.metafield?.jsonValue;
-  return { active, config: config && typeof config === 'object' && config.packs && typeof config.packs === 'object' ? config : null };
+  return {
+    active,
+    config: config && typeof config === 'object' && config.packs && typeof config.packs === 'object' ? config : null,
+    // The Bundles, Packs & Upsells app's Packs (null unless its discount is ACTIVE).
+    bundles: bundles.packs.config,
+  };
 }
 
 /**
  * Pack discounts for the Pack lines of a COD order (lines already priced as a
- * combo box are left alone). Returns { byLine: Map<lineIndex, amountMinor>,
- * titles: Map<lineIndex, title>, amountMinor }.
+ * combo box are left alone). Packs from the Bundles, Packs & Upsells app are
+ * priced from its copy (loadBundlesOffers), by the same rule. Returns
+ * { byLine: Map<lineIndex, amountMinor>, titles: Map<lineIndex, title>, amountMinor }.
  */
 export async function packAdjustments(admin, { lines, currencyCode = 'INR', skip = new Map() }) {
   const result = { byLine: new Map(), titles: new Map(), amountMinor: 0 };
   const marked = lines.map((line, index) => ({ line, index }))
     .filter(({ line, index }) => line.properties?._brix_pack_id && !skip.has(index));
   if (!marked.length) return result;
-  const { active, config } = await loadPacksContext(admin);
-  if (!active || !config) return result;
+  const { active, config, bundles } = await loadPacksContext(admin);
+  const sources = [
+    active && config ? { config, items: config.packs } : null,
+    bundles ? { config: bundles, items: bundles.packs } : null,
+  ].filter(Boolean);
+  if (!sources.length) return result;
   // Packs used on whole collections: which of those collections each line's product is in (as checkout's inCollections).
-  const packCollections = [...new Set(Object.values(config.packs).flatMap((pack) => (Array.isArray(pack?.applies?.c) ? pack.applies.c.map(String) : [])))].slice(0, 25);
+  const packCollections = [...new Set(sources.flatMap((s) => Object.values(s.items)).flatMap((pack) => (Array.isArray(pack?.applies?.c) ? pack.applies.c.map(String) : [])))].slice(0, 25);
   const variants = await loadComboVariants(admin, marked.map(({ line }) => line.variantId), packCollections);
   const decimals = decimalsFor(currencyCode);
   const minorOf = new Map();
-  const plain = marked.map(({ line, index }) => {
+  // Each line goes with the offer that holds its Pack (see offerSourceFor); each source is priced by its own config.
+  const bySource = new Map();
+  for (const { line, index } of marked) {
+    const source = offerSourceFor(String(line.properties._brix_pack_id), line.properties._brix_pack_version, sources, (pack) => pack.version);
+    if (!source) continue;
     const variant = variants.get(String(line.variantId));
     const subtotalMinor = variant ? toMinor(variant.price, decimals) * line.quantity : 0;
     minorOf.set(String(index), subtotalMinor);
-    return {
+    if (!bySource.has(source)) bySource.set(source, []);
+    bySource.get(source).push({
       id: String(index),
       quantity: line.quantity,
       packId: line.properties._brix_pack_id,
@@ -972,14 +1073,16 @@ export async function packAdjustments(admin, { lines, currencyCode = 'INR', skip
       subtotalAmount: subtotalMinor / 10 ** decimals,
       currencyCode,
       collectionIds: variant?.collectionIds || [],
-    };
-  });
-  for (const d of packDiscountsFor(config, plain)) {
-    const amount = d.percent != null ? Math.round((minorOf.get(d.id) * d.percent) / 100) : d.amount;
-    if (!(amount > 0)) continue;
-    result.byLine.set(Number(d.id), amount);
-    result.titles.set(Number(d.id), d.message);
-    result.amountMinor += amount;
+    });
+  }
+  for (const [source, plain] of bySource) {
+    for (const d of packDiscountsFor(source.config, plain)) {
+      const amount = d.percent != null ? Math.round((minorOf.get(d.id) * d.percent) / 100) : d.amount;
+      if (!(amount > 0)) continue;
+      result.byLine.set(Number(d.id), amount);
+      result.titles.set(Number(d.id), d.message);
+      result.amountMinor += amount;
+    }
   }
   return result;
 }

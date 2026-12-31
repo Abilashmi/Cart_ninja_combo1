@@ -16,6 +16,7 @@ import CartDrawerEmbedBanner from '../components/bundles/CartDrawerEmbedBanner';
 import ComboSetupTour from '../components/bundles/ComboSetupTour';
 import { readTour, startTour, setTourShop } from '../utils/combo-tour';
 import { guideOwnsModule } from '../utils/guide-runtime';
+import { useGuide } from '../components/guide/GuideProvider';
 import { getEmbedStatus } from '../services/theme-embed.server';
 import { syncComboWeightIfNeeded } from '../services/combo-weight-shopify.server';
 import { CART_DRAWER_EMBED_HANDLE, cartDrawerEmbedEditorUrl } from '../config/theme-extension';
@@ -236,6 +237,14 @@ export default function AppBundlesIndex() {
   }, []);
   const navigate = useNavigate();
   const revalidator = useRevalidator();
+  // "Take the setup tour" always starts it: when the guided setup is showing
+  // Build a Combo's steps, it pauses (its panel keeps "Resume tour"), since one
+  // tour shows at a time.
+  const guide = useGuide();
+  const takeTour = () => {
+    if (guide?.spotlightOn && guide.state?.current?.module === 'combo') guide.pause();
+    startTour();
+  };
 
   const stats = [
     { label: 'Active Templates', value: String(templateCount),  icon: PageIcon,          accent: '#1a9de0', soft: '#eef0ff' },
@@ -305,7 +314,7 @@ export default function AppBundlesIndex() {
                 <button className="bac-hero-btn bac-hero-btn--primary" data-tour="combo-create" onClick={() => navigate('/app/bundles/customize')}>
                   Create a bundle
                 </button>
-                <button className="bac-hero-btn bac-hero-btn--ghost" onClick={startTour}>
+                <button type="button" className="bac-hero-btn bac-hero-btn--ghost" data-testid="combo-take-tour" onClick={takeTour}>
                   Take the setup tour
                 </button>
               </div>
